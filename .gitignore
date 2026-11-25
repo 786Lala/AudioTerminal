@@ -1,0 +1,16 @@
+# Build output
+build/
+obj/
+*.o
+*.obj
+*.d
+*.exe
+*.pdb
+*.ilk
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
