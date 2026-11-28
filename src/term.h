@@ -1,4 +1,4 @@
-// term.h - Win32 console control: raw input, VT output, diffed frames.
+// term.h - terminal control: raw input, VT output, diffed frames (Win32 + POSIX).
 #pragma once
 
 #include <string>
@@ -7,8 +7,12 @@
 #include "canvas.h"
 #include "common.h"
 
+#ifdef _WIN32
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#else
+#include <termios.h>
 #endif
 
 namespace mt {
@@ -53,12 +57,6 @@ public:
     void setTitle(const std::wstring& title);
 
 private:
-    HANDLE out_;
-    HANDLE in_;
-    DWORD savedOutMode_;
-    DWORD savedInMode_;
-    UINT savedCP_;
-    std::wstring savedTitle_;
     bool inited_;
     bool alive_;
     bool color_;
@@ -69,7 +67,30 @@ private:
     bool forceClear_;
     std::vector<std::wstring> prev_;
     std::vector<std::wstring> cur_;
+
+#ifdef _WIN32
+    HANDLE out_;
+    HANDLE in_;
+    DWORD savedOutMode_;
+    DWORD savedInMode_;
+    UINT savedCP_;
+    std::wstring savedTitle_;
     DWORD prevButtons_;
+#else
+    int outFd_;
+    int inFd_;
+    struct termios savedTermios_;
+    int savedFlags_;
+    bool raw_;
+    std::string inputBuf_;
+    bool escPending_;
+    Clock::time_point escAt_;
+    bool haveLastClick_;
+    Clock::time_point lastClickAt_;
+    int lastClickX_;
+    int lastClickY_;
+    void parseInput(std::vector<InputEvent>& out);
+#endif
 
     void updateSize(bool* changed);
     void writeRaw(const std::wstring& s);

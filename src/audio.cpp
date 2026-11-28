@@ -12,6 +12,15 @@ namespace {
 const int kRate = 48000;
 const int kVisSize = 4096;
 const uint32_t kSeekNone = 0xFFFFFFFFu;
+
+ma_result openDecoder(const std::wstring& path, ma_decoder_config* cfg, ma_decoder* dec) {
+#ifdef _WIN32
+    return ma_decoder_init_file_w(path.c_str(), cfg, dec);
+#else
+    return ma_decoder_init_file(wideToUtf8(path).c_str(), cfg, dec);
+#endif
+}
+
 }  // namespace
 
 struct Audio::Impl {
@@ -182,7 +191,7 @@ bool Audio::open(const std::wstring& path, std::string* error) {
             impl_->decoderOpen = false;
         }
         // ma_decoder keeps pointers to itself, so it must be initialised in place.
-        ma_result r = ma_decoder_init_file_w(path.c_str(), &cfg, &impl_->decoder);
+        ma_result r = openDecoder(path, &cfg, &impl_->decoder);
         if (r != MA_SUCCESS) {
             if (error) *error = std::string("cannot decode: ") + ma_result_description(r);
             return false;
@@ -334,7 +343,7 @@ double probeDuration(const std::wstring& path) {
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, kRate);
     ma_decoder dec;
     std::memset(&dec, 0, sizeof(dec));
-    if (ma_decoder_init_file_w(path.c_str(), &cfg, &dec) != MA_SUCCESS) return -1.0;
+    if (openDecoder(path, &cfg, &dec) != MA_SUCCESS) return -1.0;
     ma_uint64 length = 0;
     ma_decoder_get_length_in_pcm_frames(&dec, &length);
     ma_decoder_uninit(&dec);

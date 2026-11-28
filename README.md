@@ -1,8 +1,9 @@
 # MiniTune
 
-A music player for the Windows terminal: a full-screen playlist, a live
-spectrum visualizer, mouse support and real audio playback, all in one small
-C++ executable with no external runtime dependencies.
+A music player for the terminal on Windows and Linux: a full-screen playlist, a
+live spectrum visualizer, mouse support and real audio playback, all in one
+small C++ executable. Paste a YouTube link and MiniTune fetches the audio, adds
+it to the playlist and starts playing it.
 
 ```
  ♪ MINITUNE v1.0   · D:\Music                                                                         01:42 TOTAL  03:38
@@ -44,10 +45,12 @@ C++ executable with no external runtime dependencies.
 │                                                                  │ │ REPEAT ALL  SHUFFLE OFF                           │
 └──────────────────────────────────────────────────────────────────┘ └───────────────────────────────────────────────────┘
  ▶ PLAYING     VOL ███████░░░  72%                                                         REPEAT ALL     4 TRACKS  03:38
- SPACE play/pause  ←→ seek  ↑↓ select  ENTER play  N/P track  +/- volume  S shuffle  R repeat  / filter  ? help  Q quit
+ SPACE play/pause  ←→ seek  ↑↓ select  ENTER play  N/P track  +/- volume  / filter  U YouTube  ? help  Q quit
 ```
 
 ## Requirements
+
+### Windows
 
 - Windows 10 or newer (the UI uses VT escape sequences, so it needs a console
   that supports them - Windows Terminal, PowerShell or cmd).
@@ -55,10 +58,32 @@ C++ executable with no external runtime dependencies.
   (32-bit)**. MSVC is not supported by the Makefile, but the sources only use
   Win32 plus standard C++14.
 
-Nothing else is required at runtime: audio decoding is handled by the vendored
-`vendor/miniaudio.h`, and the executable is linked with static libgcc/libstdc++.
+### Linux
+
+- A UTF-8 terminal with ANSI escape sequences and SGR mouse support (xterm,
+  GNOME Terminal, Konsole, Alacritty, kitty, etc.).
+- To build: `make` and a C++14 compiler (`g++` or `clang++`). The link needs
+  `-ldl -pthread -lm`; audio is handled by miniaudio's ALSA/PulseAudio/JACK
+  backends at runtime. No audio development packages are required.
+
+Local file playback needs no external runtime dependencies: decoding is handled
+by the vendored `vendor/miniaudio.h`. On Windows the executable is linked with
+static libgcc/libstdc++.
+
+The optional YouTube downloader shells out to two well-known tools:
+
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) (`yt-dlp.exe` or
+  `yt-dlp_x86.exe` on Windows, `yt-dlp` on Linux) does the download.
+- `ffmpeg` (`ffmpeg.exe` on Windows, `ffmpeg` on Linux) converts the stream to
+  MP3 so miniaudio can play it.
+
+Put both on `PATH`, next to the executable, or in a `tools/` folder beside it.
+On Linux the player also looks in `~/.local/bin`. `--yt-dlp PATH` and the
+`MINITUNE_YTDLP` environment variable override the yt-dlp location.
 
 ## Build
+
+On Windows:
 
 ```bat
 build.bat
@@ -70,22 +95,46 @@ or, with MinGW make:
 mingw32-make
 ```
 
-Both produce `build\minitune.exe`. A clean build takes about a minute; the
-4 MB miniaudio header is compiled once into `build\obj\miniaudio_impl.o` and
-reused.
+Both produce `build\minitune.exe`.
+
+On Linux:
+
+```sh
+make
+```
+
+This produces `build/minitune`. Use `make -j$(nproc)` for a parallel build, or
+run `./build.sh` for the same thing.
+
+A clean build takes about a minute; the 4 MB miniaudio header is compiled once
+into `build/obj/miniaudio_impl.o` and reused.
 
 ## Run
+
+On Windows:
 
 ```bat
 build\minitune.exe
 ```
 
-With no arguments it scans `.\music` if that folder exists, otherwise the
+On Linux:
+
+```sh
+./build/minitune
+```
+
+With no arguments it scans `./music` if that folder exists, otherwise the
 current directory (recursively, up to 7 levels). You can also point it at any
 folder:
 
 ```bat
 build\minitune.exe "D:\Music"
+```
+
+or on Linux:
+
+```sh
+./build/minitune "$HOME/Music"
 ```
 
 ### Options
@@ -94,10 +143,12 @@ build\minitune.exe "D:\Music"
 | --- | --- |
 | `folder` | Music folder to scan |
 | `--volume N` | Start volume: `0`-`100` percent or `0.0`-`1.0` |
+| `--download-dir DIR` | Folder for YouTube downloads (default: music folder) |
+| `--yt-dlp PATH` | Use a specific `yt-dlp` executable |
 | `--no-color` | Monochrome rendering |
 | `--no-audio` | Silent mode: the player runs on a clock without a device |
 | `--no-config` | Do not read or write the saved settings file |
-| `--snapshot [WxH]` | Render one frame to `build\frame.txt` and exit |
+| `--snapshot [WxH]` | Render one frame to `build/frame.txt` and exit |
 | `--size WxH` | Frame size for `--snapshot` (default `122x40`) |
 | `--self-test` | Scan, play, seek, filter, auto-advance; writes sample frames |
 | `-h`, `--help` | Usage |
@@ -119,6 +170,7 @@ build\minitune.exe "D:\Music"
 | `S` | Shuffle |
 | `R` | Repeat off → all → one |
 | `/` | Filter by title, artist or album |
+| `U` | Download from a YouTube link |
 | `ESC` | Clear the filter |
 | `F5` | Rescan the music folder |
 | `?` or `F1` | Help overlay |
@@ -134,6 +186,26 @@ deletes, and `↑` `↓` still browse the results.
 - Click the progress bar to seek.
 - Click the volume gauge in the status bar to set the level.
 
+## YouTube downloads
+
+Press `U`, paste a link, and press `ENTER`:
+
+1. MiniTune runs `yt-dlp` in the background, so the player stays responsive.
+2. The audio is converted to MP3 with `ffmpeg` and written to the music folder
+   as `<title> [<video id>].mp3`.
+3. The library is rescanned, the new track is selected, and playback starts.
+
+`Ctrl+V` pastes the clipboard into the URL bar on Windows. On Linux use your
+terminal's paste shortcut (usually `Ctrl+Shift+V` or right-click) after pressing
+`U`. Use `--download-dir` to send downloads somewhere other than the scanned
+music folder, and `--yt-dlp` if the tool is not on `PATH`. A download outside
+the music folder is still added to the current playlist, but later rescans will
+not find it. Download failures are reported in the status bar; the full output
+is kept in `%LOCALAPPDATA%\MiniTune\cache\` on Windows and in
+`$XDG_CACHE_HOME/MiniTune` (or `~/.cache/MiniTune`) on Linux.
+
+Downloading from third-party sites is subject to those sites' terms of service.
+
 ## Formats and metadata
 
 `mp3`, `wav`, `flac`, `ogg` and `oga` are decoded through miniaudio, which
@@ -148,7 +220,8 @@ formats, and for files without tags, the title is taken from the file name;
 Volume, repeat mode and shuffle are saved to:
 
 ```
-%APPDATA%\MiniTune\config.ini
+Windows:  %APPDATA%\MiniTune\config.ini
+Linux:    $XDG_CONFIG_HOME/MiniTune/config.ini  (usually ~/.config/MiniTune/config.ini)
 ```
 
 Use `--no-config` to start from defaults and leave the file untouched.
@@ -162,23 +235,29 @@ src/ui.cpp/.h       layout, panels, progress bar, visualizer, help overlay
 src/audio.cpp/.h    miniaudio device + decoder, silent clock fallback
 src/fft.cpp/.h      1024-point FFT and 40-band spectrum analyser
 src/track.cpp/.h    recursive scan, ID3 tags, filename parsing
-src/term.cpp/.h     console mode, VT output, key/mouse/mouse-wheel input
+src/platform.cpp    cross-platform paths, UTF-8, files, clock, sleep
+src/download.h      shared YouTube downloader interface
+src/download.cpp    Windows downloader (yt-dlp child process)
+src/download_posix.cpp  Linux/Unix downloader (posix_spawn)
+src/term.cpp/.h     Windows console backend
+src/term_posix.cpp  Linux/Unix terminal backend (termios + SGR mouse)
 src/canvas.cpp/.h   cell grid, box drawing, true-color ANSI rows, diffing
-src/common.h        palette, glyphs, Win32 mutex, string/time helpers
+src/common.h        palette, glyphs, mutex, string/time helpers
 tools/make_demo.cpp synthesises the demo tracks
 vendor/miniaudio.h  audio backend (miniaudio 0.11.26)
 ```
 
 ## Demo tracks
 
-`music\` contains four short synthesised pieces that are safe to redistribute.
+`music/` contains four short synthesised pieces that are safe to redistribute.
 Regenerate them at any time with:
 
 ```bat
 mingw32-make demo
 ```
 
-or `build\make_demo.exe music`.
+on Windows, or `make demo` on Linux. The generator is also available directly
+as `build\make_demo.exe music` / `build/make_demo music`.
 
 ## Tests
 
@@ -186,10 +265,16 @@ or `build\make_demo.exe music`.
 build\minitune.exe --self-test
 ```
 
+or on Linux:
+
+```sh
+./build/minitune --self-test
+```
+
 The self-test scans the folder, checks that playback advances, that the
 visualizer sees signal, that seeking and pausing work, that filtering finds
 matches, that tracks auto-advance and that repeat-one loops. It writes
-`build\frame1.txt` … `frame6.txt` in plain text at several terminal sizes.
+`build/frame1.txt` … `build/frame6.txt` in plain text at several terminal sizes.
 
 `--snapshot 80x24` renders the current state without opening an audio device or
 taking over the console, which is handy for checking layout changes.
@@ -198,6 +283,11 @@ taking over the console, which is handy for checking layout changes.
 
 - Dragging the volume or progress bar is not supported; click to set.
 - ID3 tags are read for MP3 only; FLAC/OGG metadata is ignored.
+- YouTube downloads need external `yt-dlp` and `ffmpeg`; if either is missing
+  the status bar explains what to install.
+- A download runs in the background; quitting MiniTune terminates it.
+- On Linux the URL bar relies on the terminal's own paste shortcut; MiniTune
+  does not read the X11/Wayland clipboard itself.
 - Very long file names and wide (CJK) glyphs are truncated by code unit, not by
   display cell, so they can overflow by a column.
 - The spectrum is computed from the mixed output buffer, so in silent mode

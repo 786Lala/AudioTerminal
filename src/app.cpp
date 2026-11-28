@@ -12,6 +12,37 @@ double secondsSince(const Clock::time_point& tp) {
     return std::chrono::duration<double>(Clock::now() - tp).count();
 }
 
+std::wstring clipboardText() {
+#ifdef _WIN32
+    if (!::IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::wstring();
+    if (!::OpenClipboard(NULL)) return std::wstring();
+    std::wstring text;
+    HANDLE h = ::GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* p = static_cast<const wchar_t*>(::GlobalLock(h));
+        if (p) {
+            text = p;
+            ::GlobalUnlock(h);
+        }
+    }
+    ::CloseClipboard();
+
+    // A pasted link is usually one line; do not let a trailing newline or
+    // stray whitespace break the command line.
+    std::wstring cleaned;
+    for (size_t i = 0; i < text.size(); ++i) {
+        wchar_t c = text[i];
+        if (c == L'\r' || c == L'\n') break;
+        cleaned += c;
+    }
+    return trimW(cleaned);
+#else
+    // On Unix the terminal itself injects pasted bytes; no clipboard round-trip
+    // is needed (and X11/Wayland would add a toolkit dependency).
+    return std::wstring();
+#endif
+}
+
 }  // namespace
 
 App::App()
@@ -23,6 +54,7 @@ App::App()
       volume(0.72f),
       muted(false),
       searching(false),
+      enteringUrl(false),
       showHelp(false),
       statusTtl(0.0),
       silentMode(false),
@@ -38,9 +70,12 @@ App::~App() {}
 
 bool App::init(const Options& options) {
     folder = options.folder;
+    downloadDir_ = options.downloadDir.empty() ? folder : options.downloadDir;
+    ytDlp_ = options.ytDlp;
+    download.setTool(ytDlp_);
     colorEnabled_ = options.color;
     persistConfig = options.saveConfig;
-    rngState_ = (::GetTickCount() * 2654435761u) | 1u;
+    rngState_ = (tickCount() * 2654435761u) | 1u;
 
     if (options.loadConfig) loadConfig();
     if (options.volume >= 0.0f) volume = static_cast<float>(clampd(options.volume, 0.0, 1.0));
@@ -55,11 +90,14 @@ bool App::init(const Options& options) {
 }
 
 void App::shutdown() {
+    download.stop();
     if (persistConfig) saveConfig();
     audio.shutdown();
 }
 
 void App::tick() {
+    download.poll();
+    if (download.finished()) onDownloadFinished();
     updateSpectrum();
     if (audio.isLoaded() && !audio.isPaused() && audio.ended() && !endHandled_) {
         endHandled_ = true;
@@ -70,7 +108,7 @@ void App::tick() {
 void App::draw(Canvas& canvas) {
     canvas.setMono(!colorEnabled_);
     computeLayout(layout, canvas.width(), canvas.height(),
-                  searching || !query.empty());
+                  searching || !query.empty() || enteringUrl || download.busy());
     ensureVisible();
     renderApp(canvas, *this);
 }
@@ -331,6 +369,100 @@ void App::setStatus(const std::wstring& text, double ttl) {
     statusTtl = ttl;
 }
 
+void App::openUrlEntry() {
+    if (download.busy()) {
+        setStatus(L"Wait for the current download to finish", 3.0);
+        return;
+    }
+    searching = false;
+    enteringUrl = true;
+    urlInput.clear();
+}
+
+void App::submitUrl() {
+    std::wstring url = trimW(urlInput);
+    // Links copied from chat apps often arrive wrapped in quotes.
+    if (url.size() >= 2 && ((url[0] == L'"' && url[url.size() - 1] == L'"') ||
+                            (url[0] == L'\'' && url[url.size() - 1] == L'\'')))
+        url = trimW(url.substr(1, url.size() - 2));
+    if (url.empty()) {
+        setStatus(L"Paste a YouTube link first", 3.0);
+        return;
+    }
+    bool looksLikeLink = url.find(L"://") != std::wstring::npos ||
+                         containsNoCase(url, L"youtu.be/") ||
+                         containsNoCase(url, L"youtube.com/");
+    if (!looksLikeLink) {
+        setStatus(L"Paste a full YouTube link", 4.0);
+        return;
+    }
+    if (download.busy()) {
+        setStatus(L"A download is already running", 3.0);
+        return;
+    }
+
+    if (!download.start(url, downloadDir_)) {
+        std::wstring err = download.errorText();
+        download.reset();
+        setStatus(err.empty() ? L"Could not start the download" : err, 8.0);
+        return;
+    }
+    enteringUrl = false;
+    urlInput.clear();
+    setStatus(L"Downloading audio from YouTube ...", 2.5);
+}
+
+void App::onDownloadFinished() {
+    bool failed = download.phase() == kDownloadFailed;
+    std::wstring file = download.resultPath();
+    std::wstring err = download.errorText();
+    download.reset();
+
+    if (failed) {
+        setStatus(L"Download failed: " + (err.empty() ? L"unknown error" : err), 8.0);
+        return;
+    }
+
+    rescan();
+
+    int index = -1;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        if (pathEquals(tracks[i].path, file)) {
+            index = static_cast<int>(i);
+            break;
+        }
+    }
+    if (index < 0 && !file.empty()) {
+        std::wstring name = fileNameOf(file);
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            if (pathEquals(fileNameOf(tracks[i].path), name)) {
+                index = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    // A custom --download-dir can live outside the scanned library, so add
+    // the finished file directly when the rescan did not pick it up.
+    if (index < 0 && pathExists(file)) {
+        Track t;
+        if (loadTrack(file, &t)) {
+            tracks.push_back(t);
+            index = static_cast<int>(tracks.size()) - 1;
+            rebuildView(index);
+        }
+    }
+    if (index < 0) {
+        setStatus(L"Downloaded, but the file could not be added to the playlist", 8.0);
+        return;
+    }
+
+    playIndex(index);
+    if (current == index)
+        setStatus(L"Playing " + tracks[static_cast<size_t>(index)].displayTitle() +
+                      L" (downloaded)",
+                  5.0);
+}
+
 bool App::statusVisible() const {
     if (status.empty() || statusTtl <= 0.0) return false;
     return secondsSince(statusAt) < statusTtl;
@@ -342,9 +474,10 @@ const Track* App::currentTrack() const {
 }
 
 std::wstring App::clockText() const {
-    SYSTEMTIME st;
-    ::GetLocalTime(&st);
-    return pad2(st.wHour) + L":" + pad2(st.wMinute);
+    int hour = 0;
+    int minute = 0;
+    localClock(&hour, &minute);
+    return pad2(hour) + L":" + pad2(minute);
 }
 
 double App::totalDuration() const {
@@ -376,6 +509,31 @@ void App::handleKey(const InputEvent& ev) {
 
     if (showHelp) {
         showHelp = false;
+        return;
+    }
+
+    if (enteringUrl) {
+        if (vk == VK_ESCAPE) {
+            enteringUrl = false;
+            urlInput.clear();
+            return;
+        }
+        if (vk == VK_RETURN) {
+            submitUrl();
+            return;
+        }
+        if (vk == VK_BACK) {
+            if (!urlInput.empty()) urlInput.erase(urlInput.size() - 1);
+            return;
+        }
+        if (ctrl && (ch == 22 || vk == L'V')) {
+            std::wstring paste = clipboardText();
+            if (!paste.empty() && urlInput.find(paste) == std::wstring::npos &&
+                urlInput.size() + paste.size() < 2048)
+                urlInput += paste;
+            return;
+        }
+        if (ch >= 32 && ch != 127 && urlInput.size() < 2048) urlInput += ch;
         return;
     }
 
@@ -438,6 +596,10 @@ void App::handleKey(const InputEvent& ev) {
     }
     if (lower == L'/') {
         searching = true;
+        return;
+    }
+    if (lower == L'u') {
+        openUrlEntry();
         return;
     }
     if (ch == L' ') {
@@ -579,12 +741,21 @@ void App::handleMouse(const InputEvent& ev) {
 // ----------------------------------------------------------------- config ---
 
 std::wstring App::configPath() const {
-    wchar_t buf[MAX_PATH];
-    DWORD n = ::GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
-    std::wstring dir = (n > 0) ? std::wstring(buf) : std::wstring(L".");
-    dir += L"\\MiniTune";
-    ::CreateDirectoryW(dir.c_str(), NULL);
-    return dir + L"\\config.ini";
+#ifdef _WIN32
+    std::wstring base = environmentVariable(L"APPDATA");
+    if (base.empty()) base = currentDirectory();
+    std::wstring dir = joinPath(base, L"MiniTune");
+#else
+    std::wstring base = environmentVariable(L"XDG_CONFIG_HOME");
+    if (base.empty()) {
+        std::wstring home = environmentVariable(L"HOME");
+        if (home.empty()) home = currentDirectory();
+        base = joinPath(home, L".config");
+    }
+    std::wstring dir = joinPath(base, L"MiniTune");
+#endif
+    makeDirectories(dir);
+    return joinPath(dir, L"config.ini");
 }
 
 void App::loadConfig() {

@@ -1,6 +1,7 @@
 // common.h - shared types, palette, small string/time helpers.
 #pragma once
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -8,6 +9,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#ifndef MAX_PATH
+#define MAX_PATH 4096
+#endif
+#include <mutex>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -15,22 +25,82 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <string>
 #include <vector>
 
-// MinGW.org hides the wide fopen in C++ mode; msvcrt exports it under this name.
-extern "C" FILE* __cdecl _wfopen(const wchar_t* filename, const wchar_t* mode);
-
 namespace mt {
 
-inline FILE* wfopenW(const std::wstring& path, const wchar_t* mode) {
-    return ::_wfopen(path.c_str(), mode);
+using Clock = std::chrono::steady_clock;
+
+#ifndef _WIN32
+// The player uses the Win32 names for navigation keys on every platform.
+enum {
+    VK_BACK = 0x08,
+    VK_TAB = 0x09,
+    VK_RETURN = 0x0D,
+    VK_ESCAPE = 0x1B,
+    VK_SPACE = 0x20,
+    VK_PRIOR = 0x21,
+    VK_NEXT = 0x22,
+    VK_END = 0x23,
+    VK_HOME = 0x24,
+    VK_LEFT = 0x25,
+    VK_UP = 0x26,
+    VK_RIGHT = 0x27,
+    VK_DOWN = 0x28,
+    VK_DELETE = 0x2E,
+    VK_F1 = 0x70,
+    VK_F2 = 0x71,
+    VK_F3 = 0x72,
+    VK_F4 = 0x73,
+    VK_F5 = 0x74,
+    VK_MEDIA_NEXT_TRACK = 0xB0,
+    VK_MEDIA_PREV_TRACK = 0xB1,
+    VK_MEDIA_PLAY_PAUSE = 0xB3
+};
+#endif
+
+// ---- small cross-platform runtime -----------------------------------------
+
+FILE* wfopenW(const std::wstring& path, const wchar_t* mode);
+std::wstring utf8ToWide(const std::string& s);
+std::string wideToUtf8(const std::wstring& s);
+
+std::wstring executablePath();
+std::wstring currentDirectory();
+std::wstring environmentVariable(const wchar_t* name);
+std::wstring tempDirectory();
+std::wstring absolutePath(const std::wstring& path);
+bool makeDirectory(const std::wstring& path);
+bool makeDirectories(const std::wstring& path);
+bool removeFile(const std::wstring& path);
+bool isRegularFile(const std::wstring& path);
+bool isDirectoryPath(const std::wstring& path);
+void sleepMs(int ms);
+unsigned int tickCount();
+void localClock(int* hour, int* minute);
+long processId();
+bool pathEquals(const std::wstring& a, const std::wstring& b);
+
+inline wchar_t pathSeparator() {
+#ifdef _WIN32
+    return L'\\';
+#else
+    return L'/';
+#endif
 }
 
-using Clock = std::chrono::steady_clock;
+inline std::wstring joinPath(const std::wstring& a, const std::wstring& b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    wchar_t last = a[a.size() - 1];
+    if (last == L'\\' || last == L'/') return a + b;
+    return a + pathSeparator() + b;
+}
 
 constexpr uint32_t rgb(uint32_t r, uint32_t g, uint32_t b) {
     return ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
@@ -106,14 +176,26 @@ struct Style {
 // is lighter anyway and is what we need for the audio thread hand-off.
 class Mutex {
 public:
+#ifdef _WIN32
     Mutex() { ::InitializeCriticalSection(&cs_); }
     ~Mutex() { ::DeleteCriticalSection(&cs_); }
     void lock() { ::EnterCriticalSection(&cs_); }
     void unlock() { ::LeaveCriticalSection(&cs_); }
     bool tryLock() { return ::TryEnterCriticalSection(&cs_) != 0; }
+#else
+    Mutex() {}
+    ~Mutex() {}
+    void lock() { m_.lock(); }
+    void unlock() { m_.unlock(); }
+    bool tryLock() { return m_.try_lock(); }
+#endif
 
 private:
+#ifdef _WIN32
     CRITICAL_SECTION cs_;
+#else
+    std::mutex m_;
+#endif
     Mutex(const Mutex&);
     Mutex& operator=(const Mutex&);
 };
@@ -153,26 +235,6 @@ inline int clampi(int v, int lo, int hi) {
 
 inline double clampd(double v, double lo, double hi) {
     return v < lo ? lo : (v > hi ? hi : v);
-}
-
-inline std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), NULL, 0);
-    if (n <= 0) return std::wstring();
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], n);
-    return out;
-}
-
-inline std::string wideToUtf8(const std::wstring& s) {
-    if (s.empty()) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), NULL, 0,
-                                NULL, NULL);
-    if (n <= 0) return std::string();
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], n, NULL,
-                        NULL);
-    return out;
 }
 
 inline std::wstring trimW(const std::wstring& s) {

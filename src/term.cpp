@@ -2,6 +2,8 @@
 
 #include <cstdio>
 
+#ifdef _WIN32
+
 namespace mt {
 
 namespace {
@@ -40,12 +42,7 @@ bool isModifierKey(WORD vk) {
 }  // namespace
 
 Terminal::Terminal()
-    : out_(INVALID_HANDLE_VALUE),
-      in_(INVALID_HANDLE_VALUE),
-      savedOutMode_(0),
-      savedInMode_(0),
-      savedCP_(0),
-      inited_(false),
+    : inited_(false),
       alive_(false),
       color_(true),
       cols_(80),
@@ -53,6 +50,11 @@ Terminal::Terminal()
       originX_(0),
       originY_(0),
       forceClear_(true),
+      out_(INVALID_HANDLE_VALUE),
+      in_(INVALID_HANDLE_VALUE),
+      savedOutMode_(0),
+      savedInMode_(0),
+      savedCP_(0),
       prevButtons_(0) {}
 
 Terminal::~Terminal() { shutdown(); }
@@ -273,4 +275,6 @@ void Terminal::poll(std::vector<InputEvent>& out) {
 }
 
 }  // namespace mt
+
+#endif  // _WIN32
 
