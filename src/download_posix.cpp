@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -24,6 +25,21 @@ namespace mt {
 namespace {
 
 const size_t kTailBytes = 16384;
+
+// yt-dlp is updated upstream whenever YouTube changes its player; builds that
+// are a few months old start answering with HTTP 403. These are the messages
+// that usually mean "the downloader is out of date" rather than "the link is
+// bad".
+bool needsToolUpdate(const std::wstring& detail) {
+    return containsNoCase(detail, L"HTTP Error 403") ||
+           containsNoCase(detail, L"forbidden") ||
+           containsNoCase(detail, L"sign in to confirm") ||
+           containsNoCase(detail, L"not a bot") ||
+           containsNoCase(detail, L"page needs to be reloaded") ||
+           containsNoCase(detail, L"unable to download video data") ||
+           containsNoCase(detail, L"requested format is not available") ||
+           containsNoCase(detail, L"signature solving failed");
+}
 
 std::wstring moduleDirectory() {
     std::wstring exe = executablePath();
@@ -141,14 +157,48 @@ std::wstring friendlyError(const std::wstring& raw) {
     if (containsNoCase(raw, L"ffmpeg"))
         return L"ffmpeg not found - install it to convert audio to MP3";
     if (containsNoCase(raw, L"no space left")) return L"not enough disk space";
-    if (containsNoCase(raw, L"HTTP Error 403")) return L"YouTube denied the request (HTTP 403)";
+    if (containsNoCase(raw, L"HTTP Error 403"))
+        return L"YouTube blocked the request (HTTP 403)";
     if (raw.size() > 7 && raw.compare(0, 7, L"ERROR: ") == 0) return trimW(raw.substr(7));
     return raw;
 }
 
+// Spawns argv[0] with stdin from /dev/null and stdout/stderr appended to the
+// given log files. Returns 0 on success or a spawn error code.
+int spawnLogged(const std::vector<std::string>& args, const std::wstring& outLog,
+                const std::wstring& errLog, long* pidOut) {
+    if (args.empty()) return EINVAL;
+
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (size_t i = 0; i < args.size(); ++i) argv.push_back(const_cast<char*>(args[i].c_str()));
+    argv.push_back(NULL);
+
+    std::string outLog8 = wideToUtf8(outLog);
+    std::string errLog8 = wideToUtf8(errLog);
+
+    posix_spawn_file_actions_t actions;
+    int rc = ::posix_spawn_file_actions_init(&actions);
+    if (rc != 0) return rc;
+    ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, outLog8.c_str(),
+                                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, errLog8.c_str(),
+                                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+    pid_t pid = 0;
+    rc = ::posix_spawn(&pid, argv[0], &actions, NULL, &argv[0], environ);
+    ::posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) return rc;
+
+    if (pidOut) *pidOut = static_cast<long>(pid);
+    return 0;
+}
+
 }  // namespace
 
-YouTubeDownload::YouTubeDownload() : phase_(kDownloadIdle), process_(0) {}
+YouTubeDownload::YouTubeDownload()
+    : phase_(kDownloadIdle), aux_(kAuxNone), retried_(false), process_(0) {}
 
 YouTubeDownload::~YouTubeDownload() { stop(); }
 
@@ -161,6 +211,12 @@ std::wstring YouTubeDownload::findTool() {
         std::wstring exe = findNearPlayer(names[i]);
         if (!exe.empty()) return exe;
     }
+
+    // A copy fetched by launchBootstrap() lives in the MiniTune cache and is
+    // preferable to an older distro package on PATH.
+    std::wstring managed = joinPath(cacheDirectory(), L"yt-dlp");
+    if (isRegularFile(managed)) return managed;
+
     for (int i = 0; i < 3; ++i) {
         std::wstring exe = findToolInHome(names[i]);
         if (!exe.empty()) return exe;
@@ -175,6 +231,10 @@ std::wstring YouTubeDownload::findTool() {
 bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputDir) {
     reset();
 
+    url_ = url;
+    outputDir_ = outputDir;
+    retried_ = false;
+
     if (tool_.empty()) tool_ = findTool();
     if (!tool_.empty() && !isRegularFile(tool_)) {
         std::wstring found = searchPath(tool_.c_str());
@@ -187,31 +247,36 @@ bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputD
     }
     tool_ = absolutePath(tool_);
 
-    if (!isDirectoryPath(outputDir)) {
-        makeDirectories(outputDir);
-        if (!isDirectoryPath(outputDir)) {
+    if (!isDirectoryPath(outputDir_)) {
+        makeDirectories(outputDir_);
+        if (!isDirectoryPath(outputDir_)) {
             phase_ = kDownloadFailed;
-            error_ = L"download folder not found: " + outputDir;
+            error_ = L"download folder not found: " + outputDir_;
             return false;
         }
     }
 
-    std::wstring cache = cacheDirectory();
-    if (cache.empty()) {
+    cacheDir_ = cacheDirectory();
+    if (cacheDir_.empty()) {
         phase_ = kDownloadFailed;
         error_ = L"cannot create the download cache folder";
         return false;
     }
 
     std::wstring suffix = L"-" + intToW(processId());
-    resultFile_ = joinPath(cache, L"result" + suffix + L".txt");
-    outLog_ = joinPath(cache, L"last-download.out");
-    errLog_ = joinPath(cache, L"last-download.err");
+    resultFile_ = joinPath(cacheDir_, L"result" + suffix + L".txt");
+    outLog_ = joinPath(cacheDir_, L"last-download.out");
+    errLog_ = joinPath(cacheDir_, L"last-download.err");
+
+    return launchDownload();
+}
+
+bool YouTubeDownload::launchDownload() {
     removeFile(resultFile_);
     removeFile(outLog_);
     removeFile(errLog_);
 
-    std::wstring outputTemplate = joinPath(outputDir, L"%(title)s [%(id)s].%(ext)s");
+    std::wstring outputTemplate = joinPath(outputDir_, L"%(title)s [%(id)s].%(ext)s");
     std::wstring ffmpeg = findFfmpeg();
 
     std::vector<std::string> args;
@@ -238,44 +303,82 @@ bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputD
         args.push_back(wideToUtf8(ffmpeg));
     }
     args.push_back("--");
-    args.push_back(wideToUtf8(url));
+    args.push_back(wideToUtf8(url_));
 
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (size_t i = 0; i < args.size(); ++i) argv.push_back(&args[i][0]);
-    argv.push_back(NULL);
-
-    std::string outLog8 = wideToUtf8(outLog_);
-    std::string errLog8 = wideToUtf8(errLog_);
-
-    posix_spawn_file_actions_t actions;
-    if (::posix_spawn_file_actions_init(&actions) != 0) {
-        phase_ = kDownloadFailed;
-        error_ = L"cannot prepare the download process";
-        return false;
-    }
-    ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    ::posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, outLog8.c_str(),
-                                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, errLog8.c_str(),
-                                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
-
-    pid_t pid = 0;
-    int rc = ::posix_spawn(&pid, argv[0], &actions, NULL, &argv[0], environ);
-    ::posix_spawn_file_actions_destroy(&actions);
-
+    long pid = 0;
+    int rc = spawnLogged(args, outLog_, errLog_, &pid);
     if (rc != 0) {
         phase_ = kDownloadFailed;
         error_ = L"could not start yt-dlp: " + utf8ToWide(std::string(std::strerror(rc)));
         return false;
     }
 
-    process_ = static_cast<long>(pid);
+    process_ = pid;
     phase_ = kDownloadRunning;
     started_ = Clock::now();
     result_.clear();
     error_.clear();
     return true;
+}
+
+// Asks yt-dlp to update itself. Official binaries support this; package-manager
+// installs usually refuse, in which case launchBootstrap() fetches a fresh
+// standalone build instead.
+bool YouTubeDownload::launchUpdate() {
+    std::vector<std::string> args;
+    args.push_back(wideToUtf8(tool_));
+    args.push_back("-U");
+
+    long pid = 0;
+    if (spawnLogged(args, outLog_, errLog_, &pid) != 0) return false;
+
+    process_ = pid;
+    aux_ = kAuxUpdate;
+    phase_ = kDownloadRunning;
+    return true;
+}
+
+bool YouTubeDownload::launchBootstrap() {
+    std::wstring downloader = searchPath(L"curl");
+    bool useCurl = !downloader.empty();
+    if (!useCurl) downloader = searchPath(L"wget");
+    if (downloader.empty()) return false;
+
+    bootstrapTool_ = joinPath(cacheDir_, L"yt-dlp");
+    removeFile(bootstrapTool_);
+
+    const char* url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
+    std::vector<std::string> args;
+    args.push_back(wideToUtf8(downloader));
+    if (useCurl) {
+        args.push_back("-fL");
+        args.push_back("--retry");
+        args.push_back("2");
+        args.push_back("-o");
+        args.push_back(wideToUtf8(bootstrapTool_));
+    } else {
+        args.push_back("-q");
+        args.push_back("-O");
+        args.push_back(wideToUtf8(bootstrapTool_));
+    }
+    args.push_back(url);
+
+    long pid = 0;
+    if (spawnLogged(args, outLog_, errLog_, &pid) != 0) return false;
+
+    process_ = pid;
+    aux_ = kAuxBootstrap;
+    phase_ = kDownloadRunning;
+    return true;
+}
+
+void YouTubeDownload::failAfterRecovery() {
+    phase_ = kDownloadFailed;
+    std::wstring base = friendlyError(detail_);
+    if (base.empty()) base = L"YouTube blocked the request";
+    if (!containsNoCase(base, L"update yt-dlp"))
+        base += L" - update yt-dlp and try again";
+    error_ = base;
 }
 
 void YouTubeDownload::stop() {
@@ -314,10 +417,32 @@ void YouTubeDownload::poll() {
     if (r < 0 && errno != ECHILD) return;
 
     process_ = 0;
+    bool exitedOk = (r > 0) && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+
+    if (aux_ == kAuxUpdate) {
+        aux_ = kAuxNone;
+        if (exitedOk && launchDownload()) return;
+        if (launchBootstrap()) return;
+        failAfterRecovery();
+        return;
+    }
+
+    if (aux_ == kAuxBootstrap) {
+        aux_ = kAuxNone;
+        if (exitedOk) {
+            ::chmod(wideToUtf8(bootstrapTool_).c_str(), 0755);
+            if (isRegularFile(bootstrapTool_)) {
+                tool_ = bootstrapTool_;
+                if (launchDownload()) return;
+            }
+        }
+        failAfterRecovery();
+        return;
+    }
+
     std::wstring path = lastLine(resultFile_);
     removeFile(resultFile_);
 
-    bool exitedOk = (r > 0) && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     if (exitedOk && !path.empty() && pathExists(path)) {
         result_ = path;
         error_.clear();
@@ -325,26 +450,38 @@ void YouTubeDownload::poll() {
         return;
     }
 
-    phase_ = kDownloadFailed;
     if (exitedOk) {
+        phase_ = kDownloadFailed;
         error_ = path.empty() ? L"yt-dlp did not report an output file"
                               : L"downloaded file is missing: " + path;
-    } else {
-        std::wstring detail = lastLine(errLog_);
-        if (detail.empty()) detail = lastLine(outLog_);
-        if (detail.empty()) {
-            if (r > 0 && WIFSIGNALED(status))
-                detail = L"yt-dlp was terminated";
-            else if (r > 0 && WIFEXITED(status))
-                detail = L"yt-dlp exited with code " + intToW(WEXITSTATUS(status));
-        }
-        error_ = friendlyError(detail);
+        return;
     }
+
+    std::wstring detail = lastLine(errLog_);
+    if (detail.empty()) detail = lastLine(outLog_);
+
+    if (!retried_ && needsToolUpdate(detail)) {
+        retried_ = true;
+        detail_ = detail;
+        if (launchUpdate()) return;
+        if (launchBootstrap()) return;
+    }
+
+    phase_ = kDownloadFailed;
+    if (detail.empty()) {
+        if (r > 0 && WIFSIGNALED(status))
+            detail = L"yt-dlp was terminated";
+        else if (r > 0 && WIFEXITED(status))
+            detail = L"yt-dlp exited with code " + intToW(WEXITSTATUS(status));
+    }
+    error_ = friendlyError(detail);
 }
 
 void YouTubeDownload::reset() {
     stop();
     phase_ = kDownloadIdle;
+    aux_ = kAuxNone;
+    retried_ = false;
     result_.clear();
     error_.clear();
 }

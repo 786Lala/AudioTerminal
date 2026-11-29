@@ -13,6 +13,21 @@ namespace {
 
 const size_t kTailBytes = 16384;
 
+// yt-dlp is updated upstream whenever YouTube changes its player; builds that
+// are a few months old start answering with HTTP 403. These are the messages
+// that usually mean "the downloader is out of date" rather than "the link is
+// bad".
+bool needsToolUpdate(const std::wstring& detail) {
+    return containsNoCase(detail, L"HTTP Error 403") ||
+           containsNoCase(detail, L"forbidden") ||
+           containsNoCase(detail, L"sign in to confirm") ||
+           containsNoCase(detail, L"not a bot") ||
+           containsNoCase(detail, L"page needs to be reloaded") ||
+           containsNoCase(detail, L"unable to download video data") ||
+           containsNoCase(detail, L"requested format is not available") ||
+           containsNoCase(detail, L"signature solving failed");
+}
+
 bool isFile(const std::wstring& path) {
     DWORD a = ::GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
@@ -155,14 +170,68 @@ std::wstring friendlyError(const std::wstring& raw) {
     if (containsNoCase(raw, L"ffmpeg"))
         return L"ffmpeg not found - install it to convert audio to MP3";
     if (containsNoCase(raw, L"no space left")) return L"not enough disk space";
-    if (containsNoCase(raw, L"HTTP Error 403")) return L"YouTube denied the request (HTTP 403)";
+    if (containsNoCase(raw, L"HTTP Error 403"))
+        return L"YouTube blocked the request (HTTP 403)";
     if (raw.size() > 7 && raw.compare(0, 7, L"ERROR: ") == 0) return trimW(raw.substr(7));
     return raw;
 }
 
+// Runs a command with stdin from NUL and stdout/stderr appended to the given
+// log files. Returns the process handle, or NULL when it could not start.
+HANDLE spawnLogged(const std::wstring& exe, const std::wstring& cmd,
+                   const std::wstring& workingDir, const std::wstring& outLog,
+                   const std::wstring& errLog) {
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hOut = ::CreateFileW(outLog.c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hErr = ::CreateFileW(errLog.c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hIn = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                               OPEN_EXISTING, 0, NULL);
+    if (hOut == INVALID_HANDLE_VALUE || hErr == INVALID_HANDLE_VALUE ||
+        hIn == INVALID_HANDLE_VALUE) {
+        if (hOut != INVALID_HANDLE_VALUE) ::CloseHandle(hOut);
+        if (hErr != INVALID_HANDLE_VALUE) ::CloseHandle(hErr);
+        if (hIn != INVALID_HANDLE_VALUE) ::CloseHandle(hIn);
+        return NULL;
+    }
+
+    STARTUPINFOW si;
+    ::ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = hIn;
+    si.hStdOutput = hOut;
+    si.hStdError = hErr;
+
+    PROCESS_INFORMATION pi;
+    ::ZeroMemory(&pi, sizeof(pi));
+
+    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back(L'\0');
+
+    BOOL ok = ::CreateProcessW(exe.c_str(), &mutableCmd[0], NULL, NULL, TRUE,
+                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                               NULL, workingDir.empty() ? NULL : workingDir.c_str(), &si, &pi);
+    ::CloseHandle(hOut);
+    ::CloseHandle(hErr);
+    ::CloseHandle(hIn);
+
+    if (!ok) return NULL;
+    ::CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
 }  // namespace
 
-YouTubeDownload::YouTubeDownload() : phase_(kDownloadIdle), process_(NULL) {}
+YouTubeDownload::YouTubeDownload()
+    : phase_(kDownloadIdle), aux_(kAuxNone), retried_(false), process_(NULL) {}
 
 YouTubeDownload::~YouTubeDownload() { stop(); }
 
@@ -176,6 +245,11 @@ std::wstring YouTubeDownload::findTool() {
         std::wstring exe = findNearPlayer(names[i]);
         if (!exe.empty()) return exe;
     }
+
+    // A copy fetched by launchBootstrap() lives in the MiniTune cache and is
+    // preferable to an older copy on PATH.
+    std::wstring managed = cacheDirectory() + L"\\yt-dlp.exe";
+    if (isFile(managed)) return managed;
 
     std::wstring data = environment(L"LOCALAPPDATA");
     if (!data.empty()) {
@@ -194,6 +268,10 @@ std::wstring YouTubeDownload::findTool() {
 bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputDir) {
     reset();
 
+    url_ = url;
+    outputDir_ = outputDir;
+    retried_ = false;
+
     if (tool_.empty()) tool_ = findTool();
     if (!tool_.empty() && !isFile(tool_)) {
         std::wstring found = searchPath(tool_.c_str());
@@ -210,54 +288,36 @@ bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputD
         if (n > 0 && n < MAX_PATH * 2) tool_.assign(full, n);
     }
 
-    if (!isDirectory(outputDir)) {
-        if (!outputDir.empty()) ::CreateDirectoryW(outputDir.c_str(), NULL);
-        if (!isDirectory(outputDir)) {
+    if (!isDirectory(outputDir_)) {
+        if (!outputDir_.empty()) ::CreateDirectoryW(outputDir_.c_str(), NULL);
+        if (!isDirectory(outputDir_)) {
             phase_ = kDownloadFailed;
-            error_ = L"download folder not found: " + outputDir;
+            error_ = L"download folder not found: " + outputDir_;
             return false;
         }
     }
 
-    std::wstring cache = cacheDirectory();
-    if (cache.empty()) {
+    cacheDir_ = cacheDirectory();
+    if (cacheDir_.empty()) {
         phase_ = kDownloadFailed;
         error_ = L"cannot create the download cache folder";
         return false;
     }
 
     std::wstring suffix = L"-" + intToW(static_cast<long long>(::GetCurrentProcessId()));
-    resultFile_ = cache + L"\\result" + suffix + L".txt";
-    outLog_ = cache + L"\\last-download.out";
-    errLog_ = cache + L"\\last-download.err";
+    resultFile_ = cacheDir_ + L"\\result" + suffix + L".txt";
+    outLog_ = cacheDir_ + L"\\last-download.out";
+    errLog_ = cacheDir_ + L"\\last-download.err";
+
+    return launchDownload();
+}
+
+bool YouTubeDownload::launchDownload() {
     ::DeleteFileW(resultFile_.c_str());
     ::DeleteFileW(outLog_.c_str());
     ::DeleteFileW(errLog_.c_str());
 
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = TRUE;
-
-    HANDLE hOut = ::CreateFileW(outLog_.c_str(), GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
-    HANDLE hErr = ::CreateFileW(errLog_.c_str(), GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
-    HANDLE hIn = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                               OPEN_EXISTING, 0, NULL);
-    if (hOut == INVALID_HANDLE_VALUE || hErr == INVALID_HANDLE_VALUE ||
-        hIn == INVALID_HANDLE_VALUE) {
-        if (hOut != INVALID_HANDLE_VALUE) ::CloseHandle(hOut);
-        if (hErr != INVALID_HANDLE_VALUE) ::CloseHandle(hErr);
-        if (hIn != INVALID_HANDLE_VALUE) ::CloseHandle(hIn);
-        phase_ = kDownloadFailed;
-        error_ = L"cannot create the download log files";
-        return false;
-    }
-
-    std::wstring outputTemplate = outputDir;
+    std::wstring outputTemplate = outputDir_;
     if (!outputTemplate.empty() && outputTemplate[outputTemplate.size() - 1] != L'\\')
         outputTemplate += L'\\';
     outputTemplate += L"%(title)s [%(id)s].%(ext)s";
@@ -277,42 +337,65 @@ bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputD
         cmd += quoteArg(ffmpeg);
     }
     cmd += L" -- ";
-    cmd += quoteArg(url);
+    cmd += quoteArg(url_);
 
-    STARTUPINFOW si;
-    ::ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = hIn;
-    si.hStdOutput = hOut;
-    si.hStdError = hErr;
-
-    PROCESS_INFORMATION pi;
-    ::ZeroMemory(&pi, sizeof(pi));
-
-    std::vector<wchar_t> mutableCmd(cmd.begin(), cmd.end());
-    mutableCmd.push_back(L'\0');
-
-    BOOL ok = ::CreateProcessW(tool_.c_str(), &mutableCmd[0], NULL, NULL, TRUE,
-                               CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, NULL,
-                               outputDir.c_str(), &si, &pi);
-    ::CloseHandle(hOut);
-    ::CloseHandle(hErr);
-    ::CloseHandle(hIn);
-
-    if (!ok) {
+    HANDLE process = spawnLogged(tool_, cmd, outputDir_, outLog_, errLog_);
+    if (!process) {
         phase_ = kDownloadFailed;
         error_ = L"could not start yt-dlp (error " + intToW(::GetLastError()) + L")";
         return false;
     }
 
-    ::CloseHandle(pi.hThread);
-    process_ = pi.hProcess;
+    process_ = process;
     phase_ = kDownloadRunning;
     started_ = Clock::now();
     result_.clear();
     error_.clear();
     return true;
+}
+
+// Asks yt-dlp to update itself. Official binaries support this; package-manager
+// installs usually refuse, in which case launchBootstrap() fetches a fresh
+// standalone build instead.
+bool YouTubeDownload::launchUpdate() {
+    std::wstring cmd = quoteArg(tool_) + L" -U";
+    HANDLE process = spawnLogged(tool_, cmd, std::wstring(), outLog_, errLog_);
+    if (!process) return false;
+
+    process_ = process;
+    aux_ = kAuxUpdate;
+    phase_ = kDownloadRunning;
+    return true;
+}
+
+bool YouTubeDownload::launchBootstrap() {
+    std::wstring downloader = searchPath(L"curl.exe");
+    if (downloader.empty()) return false;
+
+    bootstrapTool_ = cacheDir_ + L"\\yt-dlp.exe";
+    ::DeleteFileW(bootstrapTool_.c_str());
+
+    std::wstring cmd = quoteArg(downloader);
+    cmd += L" -fL --retry 2 -o ";
+    cmd += quoteArg(bootstrapTool_);
+    cmd += L" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
+    HANDLE process = spawnLogged(downloader, cmd, std::wstring(), outLog_, errLog_);
+    if (!process) return false;
+
+    process_ = process;
+    aux_ = kAuxBootstrap;
+    phase_ = kDownloadRunning;
+    return true;
+}
+
+void YouTubeDownload::failAfterRecovery() {
+    phase_ = kDownloadFailed;
+    std::wstring base = friendlyError(detail_);
+    if (base.empty()) base = L"YouTube blocked the request";
+    if (!containsNoCase(base, L"update yt-dlp"))
+        base += L" - update yt-dlp and try again";
+    error_ = base;
 }
 
 void YouTubeDownload::stop() {
@@ -337,30 +420,62 @@ void YouTubeDownload::poll() {
     ::GetExitCodeProcess(process_, &code);
     ::CloseHandle(process_);
     process_ = NULL;
+    bool exitedOk = code == 0;
+
+    if (aux_ == kAuxUpdate) {
+        aux_ = kAuxNone;
+        if (exitedOk && launchDownload()) return;
+        if (launchBootstrap()) return;
+        failAfterRecovery();
+        return;
+    }
+
+    if (aux_ == kAuxBootstrap) {
+        aux_ = kAuxNone;
+        if (exitedOk && isFile(bootstrapTool_)) {
+            tool_ = bootstrapTool_;
+            if (launchDownload()) return;
+        }
+        failAfterRecovery();
+        return;
+    }
 
     std::wstring path = lastLine(resultFile_);
     ::DeleteFileW(resultFile_.c_str());
-    if (code == 0 && !path.empty() && pathExists(path)) {
+
+    if (exitedOk && !path.empty() && pathExists(path)) {
         result_ = path;
         error_.clear();
         phase_ = kDownloadDone;
         return;
     }
 
-    phase_ = kDownloadFailed;
-    if (code == 0) {
+    if (exitedOk) {
+        phase_ = kDownloadFailed;
         error_ = path.empty() ? L"yt-dlp did not report an output file"
                               : L"downloaded file is missing: " + path;
-    } else {
-        std::wstring detail = lastLine(errLog_);
-        if (detail.empty()) detail = lastLine(outLog_);
-        error_ = friendlyError(detail);
+        return;
     }
+
+    std::wstring detail = lastLine(errLog_);
+    if (detail.empty()) detail = lastLine(outLog_);
+
+    if (!retried_ && needsToolUpdate(detail)) {
+        retried_ = true;
+        detail_ = detail;
+        if (launchUpdate()) return;
+        if (launchBootstrap()) return;
+    }
+
+    phase_ = kDownloadFailed;
+    error_ = friendlyError(detail);
 }
 
 void YouTubeDownload::reset() {
     stop();
     phase_ = kDownloadIdle;
+    aux_ = kAuxNone;
+    retried_ = false;
     result_.clear();
     error_.clear();
 }

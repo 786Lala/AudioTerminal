@@ -79,7 +79,10 @@ The optional YouTube downloader shells out to two well-known tools:
 
 Put both on `PATH`, next to the executable, or in a `tools/` folder beside it.
 On Linux the player also looks in `~/.local/bin`. `--yt-dlp PATH` and the
-`MINITUNE_YTDLP` environment variable override the yt-dlp location.
+`MINITUNE_YTDLP` environment variable override the yt-dlp location. If YouTube
+rejects an outdated downloader (HTTP 403), MiniTune asks yt-dlp to update itself
+and, when that is not possible (for example a package-manager install), fetches
+a current standalone build into its cache folder and retries once.
 
 ## Build
 
@@ -203,6 +206,12 @@ the music folder is still added to the current playlist, but later rescans will
 not find it. Download failures are reported in the status bar; the full output
 is kept in `%LOCALAPPDATA%\MiniTune\cache\` on Windows and in
 `$XDG_CACHE_HOME/MiniTune` (or `~/.cache/MiniTune`) on Linux.
+
+YouTube regularly changes the player API, so old yt-dlp builds start returning
+HTTP 403 ("YouTube denied the request"). When that happens MiniTune updates
+yt-dlp and retries the download once, without asking. The refreshed copy is
+kept in the cache folder (`yt-dlp` / `yt-dlp.exe`) and is preferred on later
+runs.
 
 Downloading from third-party sites is subject to those sites' terms of service.
 

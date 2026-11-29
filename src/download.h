@@ -41,6 +41,13 @@ public:
     double elapsed() const;
 
 private:
+    enum AuxTask { kAuxNone, kAuxUpdate, kAuxBootstrap };
+
+    bool launchDownload();
+    bool launchUpdate();
+    bool launchBootstrap();
+    void failAfterRecovery();
+
     DownloadPhase phase_;
     std::wstring tool_;
     std::wstring result_;
@@ -48,6 +55,13 @@ private:
     std::wstring resultFile_;
     std::wstring outLog_;
     std::wstring errLog_;
+    std::wstring url_;
+    std::wstring outputDir_;
+    std::wstring cacheDir_;
+    std::wstring bootstrapTool_;
+    std::wstring detail_;
+    AuxTask aux_;
+    bool retried_;
 #ifdef _WIN32
     HANDLE process_;
 #else
