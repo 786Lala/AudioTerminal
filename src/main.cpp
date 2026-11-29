@@ -9,27 +9,28 @@
 #include "canvas.h"
 #include "common.h"
 #include "term.h"
+#ifdef _WIN32
 #include <shellapi.h>
+#endif
 
 using namespace mt;
 
 namespace {
 
-std::vector<std::wstring> commandLineArgs() {
+std::vector<std::wstring> commandLineArgs(int argc, char** argv) {
     std::vector<std::wstring> out;
-    int argc = 0;
-    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
-    if (!argv) return out;
-    for (int i = 0; i < argc; ++i) out.push_back(std::wstring(argv[i]));
-    ::LocalFree(argv);
+    (void)argc;
+    (void)argv;
+#ifdef _WIN32
+    int n = 0;
+    LPWSTR* wide = ::CommandLineToArgvW(::GetCommandLineW(), &n);
+    if (!wide) return out;
+    for (int i = 0; i < n; ++i) out.push_back(std::wstring(wide[i]));
+    ::LocalFree(wide);
+#else
+    for (int i = 0; argv && argv[i]; ++i) out.push_back(utf8ToWide(std::string(argv[i])));
+#endif
     return out;
-}
-
-std::wstring absolutePath(const std::wstring& p) {
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = ::GetFullPathNameW(p.c_str(), MAX_PATH * 2, buf, NULL);
-    if (n == 0 || n >= MAX_PATH * 2) return p;
-    return std::wstring(buf, n);
 }
 
 void printUsage() {
@@ -38,8 +39,10 @@ void printUsage() {
         "\n"
         "Usage: minitune [folder] [options]\n"
         "\n"
-        "  folder            music folder to scan (default: .\\music, else current dir)\n"
+        "  folder            music folder to scan (default: ./music, else current dir)\n"
         "  --volume N        startup volume, 0-100 (percent) or 0.0-1.0\n"
+        "  --download-dir D  folder for YouTube downloads (default: music folder)\n"
+        "  --yt-dlp PATH     yt-dlp executable for YouTube downloads\n"
         "  --no-color        monochrome output\n"
         "  --no-audio        silent mode (interface + clock, no sound device)\n"
         "  --no-config       ignore the saved settings file\n"
@@ -51,9 +54,12 @@ void printUsage() {
         "\n"
         "Keys: SPACE play/pause, ENTER play, UP/DOWN select, N/P next/prev,\n"
         "      LEFT/RIGHT seek, +/- volume, S shuffle, R repeat, / filter,\n"
-        "      ? help, Q quit.  The mouse works too.\n"
+        "      U download a YouTube link, ? help, Q quit.\n"
+        "      The mouse works too.\n"
         "\n"
-        "Supported formats: mp3, flac, wav, ogg.\n";
+        "Supported formats: mp3, flac, wav, ogg.\n"
+        "YouTube downloads need yt-dlp and ffmpeg (on PATH, next to the\n"
+        "player, or in a tools/ folder).\n";
     std::fputs(usage, stdout);
 }
 
@@ -111,6 +117,8 @@ InputEvent makeKey(int vk, wchar_t ch) {
 
 // ------------------------------------------------------------------ modes ---
 
+std::wstring buildFile(const wchar_t* name) { return joinPath(L"build", name); }
+
 void printFrame(const Canvas& canvas, const std::wstring& path) {
     std::wstring out;
     for (int y = 0; y < canvas.height(); ++y) {
@@ -129,7 +137,7 @@ int runSnapshot(const Options& opt, int width, int height) {
         std::fprintf(stderr, "folder not found\n");
         return 1;
     }
-    ::CreateDirectoryW(L"build", NULL);
+    makeDirectory(L"build");
     Options o = opt;
     o.saveConfig = false;
     o.audio = false;  // a still frame never needs the sound device
@@ -138,7 +146,7 @@ int runSnapshot(const Options& opt, int width, int height) {
     Canvas canvas;
     canvas.resize(width, height);
     app.draw(canvas);
-    printFrame(canvas, L"build\\frame.txt");
+    printFrame(canvas, buildFile(L"frame.txt"));
     std::printf("tracks=%d snapshot=build/frame.txt size=%dx%d\n",
                 static_cast<int>(app.tracks.size()), width, height);
     app.shutdown();
@@ -146,8 +154,10 @@ int runSnapshot(const Options& opt, int width, int height) {
 }
 
 int runSelfTest(const Options& opt) {
+#ifdef _WIN32
     ::SetConsoleOutputCP(CP_UTF8);
-    ::CreateDirectoryW(L"build", NULL);
+#endif
+    makeDirectory(L"build");
 
     Options o = opt;
     o.loadConfig = false;
@@ -158,6 +168,10 @@ int runSelfTest(const Options& opt) {
     app.init(o);
 
     std::printf("tracks: %d\n", static_cast<int>(app.tracks.size()));
+    {
+        std::wstring tool = YouTubeDownload::findTool();
+        std::printf("yt-dlp: %s\n", tool.empty() ? "not found" : wideToUtf8(tool).c_str());
+    }
     for (size_t i = 0; i < app.tracks.size() && i < 12; ++i) {
         const Track& t = app.tracks[i];
         std::printf("  %02d  %-32s  %-24s  %6.1fs\n", static_cast<int>(i + 1),
@@ -176,7 +190,7 @@ int runSelfTest(const Options& opt) {
 
     // Frame 1: idle view.
     app.draw(canvas);
-    printFrame(canvas, L"build\\frame1.txt");
+    printFrame(canvas, buildFile(L"frame1.txt"));
 
     // Play the first track and let it run for 1.6 s.
     InputEvent enter;
@@ -185,7 +199,7 @@ int runSelfTest(const Options& opt) {
     app.handleInput(enter);
     for (int i = 0; i < 160; ++i) {
         app.tick();
-        ::Sleep(10);
+        sleepMs(10);
     }
     double pos = app.audio.position();
     std::printf("playing=%d position=%.2fs device=%d\n", app.audio.isPlaying() ? 1 : 0, pos,
@@ -208,7 +222,7 @@ int runSelfTest(const Options& opt) {
         Canvas playingCanvas;
         playingCanvas.resize(122, 40);
         app.draw(playingCanvas);
-        printFrame(playingCanvas, L"build\\frame2.txt");
+        printFrame(playingCanvas, buildFile(L"frame2.txt"));
     }
 
     // Frames 5/6: the same state at a stacked and a small terminal size.
@@ -216,7 +230,7 @@ int runSelfTest(const Options& opt) {
         Canvas small;
         small.resize(i == 0 ? 100 : 60, i == 0 ? 30 : 20);
         app.draw(small);
-        printFrame(small, i == 0 ? L"build\\frame5.txt" : L"build\\frame6.txt");
+        printFrame(small, i == 0 ? buildFile(L"frame5.txt") : buildFile(L"frame6.txt"));
     }
 
     // Seek, pause, filter.
@@ -250,7 +264,7 @@ int runSelfTest(const Options& opt) {
     Canvas searchCanvas;
     searchCanvas.resize(122, 40);
     app.draw(searchCanvas);
-    printFrame(searchCanvas, L"build\\frame3.txt");
+    printFrame(searchCanvas, buildFile(L"frame3.txt"));
 
     // Committed filter + paused state.
     InputEvent enter2;
@@ -272,12 +286,21 @@ int runSelfTest(const Options& opt) {
     Canvas helpCanvas;
     helpCanvas.resize(122, 40);
     app.draw(helpCanvas);
-    printFrame(helpCanvas, L"build\\frame4.txt");
+    printFrame(helpCanvas, buildFile(L"frame4.txt"));
     app.handleInput(makeKey(L'?', 0));
     if (app.showHelp) {
         std::printf("FAIL: help did not toggle\n");
         ok = false;
     }
+
+    // The YouTube URL bar can be opened, typed into and cancelled offline.
+    app.handleInput(makeKey(L'u', 0));
+    bool urlEntry = app.enteringUrl;
+    app.handleInput(makeKey(0, L'x'));
+    app.handleInput(makeKey(VK_ESCAPE, 0));
+    bool urlCleared = !app.enteringUrl && app.urlInput.empty();
+    std::printf("url entry: %s\n", urlEntry && urlCleared ? "ok" : "FAILED");
+    if (!urlEntry || !urlCleared) ok = false;
 
     // End of track: normal auto-advance, then repeat-one looping.
     if (app.audio.hasDevice()) {
@@ -285,7 +308,7 @@ int runSelfTest(const Options& opt) {
         app.audio.seek(app.audio.duration() - 0.10);
         for (int i = 0; i < 120 && app.current == 0; ++i) {
             app.tick();
-            ::Sleep(10);
+        sleepMs(10);
         }
         std::printf("auto-advance: track %d\n", app.current + 1);
         if (app.current != 1) {
@@ -298,7 +321,7 @@ int runSelfTest(const Options& opt) {
         bool looped = false;
         for (int i = 0; i < 120; ++i) {
             app.tick();
-            ::Sleep(10);
+        sleepMs(10);
             if (app.current == 1 && app.audio.position() < 0.6) {
                 looped = true;
                 break;
@@ -321,8 +344,8 @@ int runSelfTest(const Options& opt) {
 
 }  // namespace
 
-int main() {
-    std::vector<std::wstring> args = commandLineArgs();
+int main(int argc, char** argv) {
+    std::vector<std::wstring> args = commandLineArgs(argc, argv);
 
     Options opt;
     std::wstring folderArg;
@@ -361,6 +384,10 @@ int main() {
             }
         } else if (a == L"--volume" && i + 1 < args.size()) {
             badVolume = !parseVolume(args[++i], &opt.volume);
+        } else if (a == L"--download-dir" && i + 1 < args.size()) {
+            opt.downloadDir = args[++i];
+        } else if (a == L"--yt-dlp" && i + 1 < args.size()) {
+            opt.ytDlp = args[++i];
         } else if (!a.empty() && a[0] == L'-') {
             std::fprintf(stderr, "unknown option: %s\n", wideToUtf8(a).c_str());
             printUsage();
@@ -377,13 +404,12 @@ int main() {
     if (folderArg.empty()) {
         if (isDirectory(L"music"))
             folderArg = L"music";
-        else {
-            wchar_t cwd[MAX_PATH];
-            DWORD n = ::GetCurrentDirectoryW(MAX_PATH, cwd);
-            folderArg = n > 0 ? std::wstring(cwd, n) : std::wstring(L".");
-        }
+        else
+            folderArg = currentDirectory();
     }
     opt.folder = absolutePath(folderArg);
+    if (!opt.downloadDir.empty()) opt.downloadDir = absolutePath(opt.downloadDir);
+    if (!opt.ytDlp.empty() && isRegularFile(opt.ytDlp)) opt.ytDlp = absolutePath(opt.ytDlp);
 
     if (selfTest) return runSelfTest(opt);
     if (snapshot) return runSnapshot(opt, snapW, snapH);
@@ -391,8 +417,8 @@ int main() {
     Terminal term;
     if (!term.init(opt.color)) {
         std::fprintf(stderr,
-                     "MiniTune needs an interactive console with ANSI support.\n"
-                     "Run it in Windows Terminal or PowerShell (not redirected/piped).\n");
+                     "MiniTune needs an interactive terminal with ANSI support.\n"
+                     "Run it directly in a terminal, not redirected or piped.\n");
         return 1;
     }
 
@@ -425,7 +451,7 @@ int main() {
             app.tick();
             app.draw(canvas);
             term.present(canvas);
-            ::Sleep(16);
+            sleepMs(16);
         }
         double pos = app.audio.position();
         bool hadDevice = app.audio.hasDevice();
@@ -458,7 +484,7 @@ int main() {
         if (nextFrame > now) {
             long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(nextFrame - now)
                                .count();
-            if (ms > 0) ::Sleep(static_cast<DWORD>(ms));
+            if (ms > 0) sleepMs(static_cast<int>(ms));
         } else {
             nextFrame = now;
         }

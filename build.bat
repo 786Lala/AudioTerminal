@@ -15,7 +15,7 @@ if not exist build\obj\miniaudio_impl.o (
 )
 
 echo [2/2] compiling MiniTune...
-%CXX% %CXXFLAGS% src\main.cpp src\app.cpp src\ui.cpp src\audio.cpp src\fft.cpp src\track.cpp src\term.cpp src\canvas.cpp build\obj\miniaudio_impl.o -o build\minitune.exe %LDLIBS%
+%CXX% %CXXFLAGS% src\main.cpp src\app.cpp src\ui.cpp src\audio.cpp src\fft.cpp src\track.cpp src\term.cpp src\canvas.cpp src\download.cpp src\platform.cpp build\obj\miniaudio_impl.o -o build\minitune.exe %LDLIBS%
 if errorlevel 1 goto :fail
 
 echo Built build\minitune.exe

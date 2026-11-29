@@ -6,6 +6,7 @@
 
 #include "audio.h"
 #include "common.h"
+#include "download.h"
 #include "term.h"
 #include "track.h"
 #include "ui.h"
@@ -16,13 +17,16 @@ enum RepeatMode { kRepeatOff = 0, kRepeatAll = 1, kRepeatOne = 2 };
 
 struct Options {
     std::wstring folder;
+    std::wstring downloadDir;
+    std::wstring ytDlp;
     bool color;
     bool audio;
     float volume;    // < 0 means "use saved setting"
     bool loadConfig;
     bool saveConfig;
 
-    Options() : color(true), audio(true), volume(-1.0f), loadConfig(true), saveConfig(true) {}
+    Options()
+        : color(true), audio(true), volume(-1.0f), loadConfig(true), saveConfig(true) {}
 };
 
 class App {
@@ -52,6 +56,9 @@ public:
     bool muted;
     bool searching;
     std::wstring query;
+    bool enteringUrl;
+    std::wstring urlInput;
+    YouTubeDownload download;
     bool showHelp;
     std::wstring status;
     Clock::time_point statusAt;
@@ -72,6 +79,8 @@ private:
     bool quit_;
     bool endHandled_;
     bool colorEnabled_;
+    std::wstring downloadDir_;
+    std::wstring ytDlp_;
     std::vector<int> history_;
     unsigned int rngState_;
 
@@ -92,6 +101,9 @@ private:
     void toggleMute();
     void toggleShuffle();
     void cycleRepeat();
+    void openUrlEntry();
+    void submitUrl();
+    void onDownloadFinished();
     void setStatus(const std::wstring& text, double ttl);
     void handleKey(const InputEvent& ev);
     void handleMouse(const InputEvent& ev);

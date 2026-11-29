@@ -6,6 +6,11 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+
 #include "audio.h"
 
 namespace mt {
@@ -212,6 +217,7 @@ void titleFromFileName(const std::wstring& path, Track* t) {
 
 void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out) {
     if (depth > 7) return;
+#ifdef _WIN32
     WIN32_FIND_DATAW fd;
     std::wstring pattern = dir + L"\\*";
     HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
@@ -236,6 +242,39 @@ void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out) {
     } while (::FindNextFileW(h, &fd));
 
     ::FindClose(h);
+#else
+    std::string dir8 = wideToUtf8(dir);
+    DIR* d = ::opendir(dir8.c_str());
+    if (!d) return;
+    while (struct dirent* ent = ::readdir(d)) {
+        std::string name8 = ent->d_name;
+        if (name8 == "." || name8 == "..") continue;
+        std::wstring name = utf8ToWide(name8);
+        if (name.empty()) continue;
+
+        std::string full8 = dir8 + "/" + name8;
+        struct stat st;
+        if (::lstat(full8.c_str(), &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            // Follow links to files, but never into linked directories: that
+            // keeps a music library of symlinked tracks working without
+            // risking a recursive loop.
+            if (::stat(full8.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            if (name[0] == L'.') continue;
+            if (name == L"$RECYCLE.BIN" || name == L"System Volume Information") continue;
+            scanDir(dir + L"/" + name, depth + 1, out);
+        } else if (S_ISREG(st.st_mode)) {
+            std::wstring ext = extensionOf(name);
+            if (!isSupportedAudio(ext)) continue;
+            Track t;
+            if (loadTrack(dir + L"/" + name, &t)) out.push_back(t);
+        }
+    }
+    ::closedir(d);
+#endif
 }
 
 }  // namespace
@@ -276,12 +315,22 @@ std::wstring extensionOf(const std::wstring& path) {
 }
 
 bool pathExists(const std::wstring& path) {
+#ifdef _WIN32
     return ::GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return ::stat(wideToUtf8(path).c_str(), &st) == 0;
+#endif
 }
 
 bool isDirectory(const std::wstring& path) {
+#ifdef _WIN32
     DWORD a = ::GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return ::stat(wideToUtf8(path).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
 }
 
 static void sanitizeFields(Track* t) {

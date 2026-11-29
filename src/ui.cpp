@@ -22,13 +22,21 @@ struct Hint {
 const Hint kHints[] = {
     {L"SPACE", L"play/pause"},   {L"\u2190\u2192", L"seek"},   {L"\u2191\u2193", L"select"},
     {L"ENTER", L"play"},         {L"N/P", L"track"},            {L"+/-", L"volume"},
-    {L"S", L"shuffle"},          {L"R", L"repeat"},             {L"/", L"filter"},
-    {L"?", L"help"},             {L"Q", L"quit"},
+    {L"/", L"filter"},           {L"U", L"YouTube"},            {L"?", L"help"},
+    {L"Q", L"quit"},
 };
 
 const Hint kSearchHints[] = {
     {L"TYPE", L"to filter"}, {L"ENTER", L"apply"}, {L"ESC", L"clear"},
     {L"\u2191\u2193", L"browse"}, {L"BKSP", L"delete"},
+};
+
+const Hint kUrlHints[] = {
+    {L"PASTE", L"link"}, {L"ENTER", L"download"}, {L"ESC", L"cancel"},
+};
+
+const Hint kDownloadHints[] = {
+    {L"DOWNLOADING", L"audio will play when ready"}, {L"Q", L"quit"},
 };
 
 std::wstring repeatLabel(RepeatMode m) {
@@ -272,7 +280,7 @@ void drawEmptyState(Canvas& c, const App& app) {
         styles.push_back(Style(theme::accent2, theme::panel));
         lines.push_back(L"");
         styles.push_back(Style(theme::text, theme::panel));
-        lines.push_back(L"F5 rescan    Q quit");
+        lines.push_back(L"F5 rescan    U YouTube link    Q quit");
         styles.push_back(Style(theme::textFaint, theme::panel));
     }
 
@@ -285,6 +293,48 @@ void drawEmptyState(Canvas& c, const App& app) {
         if (x < list.x + 1) x = list.x + 1;
         c.text(x, y + i, lines[static_cast<size_t>(i)], styles[static_cast<size_t>(i)]);
     }
+}
+
+void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
+    Style bg(theme::text, theme::panelAlt);
+    c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
+
+    if (app.download.busy()) {
+        static const wchar_t kSpin[4] = {L'|', L'/', L'-', L'\\'};
+        int frame = static_cast<int>(app.download.elapsed() * 8.0) & 3;
+        std::wstring label = std::wstring(1, kSpin[frame]) + L" DOWNLOADING";
+        c.text(b.x + 2, y, label, Style(theme::accent2, theme::panelAlt, true));
+        int x = b.x + 3 + static_cast<int>(label.size());
+        int avail = b.x + b.w - 3 - x;
+        if (avail > 8) {
+            std::wstring detail = L"fetching audio";
+            c.text(x, y, elide(detail, avail), Style(theme::textDim, theme::panelAlt));
+        }
+        std::wstring secs = intToW(static_cast<long long>(app.download.elapsed())) + L"s";
+        c.textRight(b.x + b.w - 3, y, secs, Style(theme::textFaint, theme::panelAlt));
+        return;
+    }
+
+    c.text(b.x + 2, y, L"URL", Style(theme::accent3, theme::panelAlt, true));
+
+    int qx = b.x + 6;
+    int rightSpace = b.w >= 54 ? 28 : 0;
+    int queryMax = b.w - 2 - 6 - rightSpace;
+    if (queryMax < 4) queryMax = 4;
+
+    if (app.urlInput.empty()) {
+        c.text(qx, y, L"paste a YouTube link", Style(theme::textFaint, theme::panelAlt));
+    } else {
+        c.text(qx, y, elide(app.urlInput, queryMax), Style(theme::text, theme::panelAlt, true));
+    }
+    std::wstring shown = elide(app.urlInput, queryMax);
+    int cx = qx + static_cast<int>(shown.size());
+    if (cx >= qx + queryMax) cx = qx + queryMax - 1;
+    c.set(cx, y, glyph::CURSOR, Style(theme::accent3, theme::panelAlt));
+
+    if (b.w >= 54)
+        c.textRight(b.x + b.w - 3, y, L"ENTER download  ESC cancel",
+                    Style(theme::textFaint, theme::panelAlt));
 }
 
 void drawPlaylist(Canvas& c, const App& app) {
@@ -304,31 +354,37 @@ void drawPlaylist(Canvas& c, const App& app) {
           Style(theme::textDim, theme::bg, true), rightLabel, Style(theme::textFaint, theme::bg));
 
     if (L.searchRow >= 0) {
-        int y = L.searchRow;
-        Style bg(theme::text, theme::panelAlt);
-        c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
-        c.text(b.x + 2, y, L"/", Style(theme::accent, theme::panelAlt, true));
+        bool showFilter = (app.searching || !app.query.empty()) && !app.enteringUrl;
+        if (showFilter) {
+            int y = L.searchRow;
+            Style bg(theme::text, theme::panelAlt);
+            c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
+            c.text(b.x + 2, y, L"/", Style(theme::accent, theme::panelAlt, true));
 
-        int qx = b.x + 4;
-        int rightSpace = 18;
-        int queryMax = b.w - 2 - 4 - rightSpace;
-        if (queryMax < 4) queryMax = 4;
+            int qx = b.x + 4;
+            int rightSpace = 18;
+            int queryMax = b.w - 2 - 4 - rightSpace;
+            if (queryMax < 4) queryMax = 4;
 
-        if (app.query.empty()) {
-            c.text(qx, y, L"filter by title, artist or album",
-                   Style(theme::textFaint, theme::panelAlt));
+            if (app.query.empty()) {
+                c.text(qx, y, L"filter by title, artist or album",
+                       Style(theme::textFaint, theme::panelAlt));
+            } else {
+                c.text(qx, y, elide(app.query, queryMax),
+                       Style(theme::text, theme::panelAlt, true));
+            }
+            if (app.searching) {
+                int cx = qx + static_cast<int>(app.query.size());
+                if (cx >= qx + queryMax) cx = qx + queryMax - 1;
+                c.set(cx, y, glyph::CURSOR, Style(theme::accent, theme::panelAlt));
+            }
+
+            std::wstring hint = app.searching ? L"ENTER apply  ESC clear" : L"ESC clear";
+            if (b.w >= 50)
+                c.textRight(b.x + b.w - 3, y, hint, Style(theme::textFaint, theme::panelAlt));
         } else {
-            c.text(qx, y, elide(app.query, queryMax), Style(theme::text, theme::panelAlt, true));
+            drawUrlBar(c, app, b, L.searchRow);
         }
-        if (app.searching) {
-            int cx = qx + static_cast<int>(app.query.size());
-            if (cx >= qx + queryMax) cx = qx + queryMax - 1;
-            c.set(cx, y, glyph::CURSOR, Style(theme::accent, theme::panelAlt));
-        }
-
-        std::wstring hint = app.searching ? L"ENTER apply  ESC clear" : L"ESC clear";
-        if (b.w >= 50)
-            c.textRight(b.x + b.w - 3, y, hint, Style(theme::textFaint, theme::panelAlt));
     }
 
     if (app.tracks.empty()) {
@@ -765,7 +821,18 @@ void drawStatusBar(Canvas& c, const App& app) {
         rightEdge -= static_cast<int>(clock.size()) + 2;
     }
 
-    if (app.statusVisible()) {
+    if (app.download.busy()) {
+        static const wchar_t kSpin[4] = {L'|', L'/', L'-', L'\\'};
+        int frame = static_cast<int>(app.download.elapsed() * 8.0) & 3;
+        std::wstring text = std::wstring(1, kSpin[frame]) + L" DOWNLOADING " +
+                            intToW(static_cast<long long>(app.download.elapsed())) + L"s";
+        int avail = rightEdge - x;
+        if (avail > 8) {
+            text = elide(text, avail);
+            c.text(rightEdge - static_cast<int>(text.size()) + 1, y, text,
+                   Style(theme::accent2, theme::panelAlt, true));
+        }
+    } else if (app.statusVisible()) {
         int avail = rightEdge - x;
         if (avail > 4) {
             std::wstring text = elide(app.status, avail);
@@ -786,8 +853,14 @@ void drawFooter(Canvas& c, const App& app) {
     int y = c.height() - 1;
     if (y <= app.layout.statusRow) return;
     c.fill(0, y, c.width(), 1, L' ', Style(theme::text, theme::bg));
-    if (app.searching || !app.query.empty()) {
+    if (app.enteringUrl) {
+        drawHints(c, y, kUrlHints, sizeof(kUrlHints) / sizeof(kUrlHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.searching || !app.query.empty()) {
         drawHints(c, y, kSearchHints, sizeof(kSearchHints) / sizeof(kSearchHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.download.busy()) {
+        drawHints(c, y, kDownloadHints, sizeof(kDownloadHints) / sizeof(kDownloadHints[0]), 1,
                   c.width() - 1);
     } else {
         drawHints(c, y, kHints, sizeof(kHints) / sizeof(kHints[0]), 1, c.width() - 1);
@@ -854,12 +927,15 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, rx, y, L"WHEEL", L"scroll list", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
+        drawKeyLine(c, rx, y, L"U", L"YouTube URL", 9);
     } else {
         drawKeyLine(c, lx, y, L"SPACE", L"play / pause", 9);
         ++y;
         drawKeyLine(c, lx, y, L"ENTER", L"play selection", 9);
         ++y;
         drawKeyLine(c, lx, y, L"/", L"filter", 9);
+        ++y;
+        drawKeyLine(c, lx, y, L"U", L"download URL", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
     }
