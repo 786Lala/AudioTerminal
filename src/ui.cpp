@@ -22,8 +22,9 @@ struct Hint {
 const Hint kHints[] = {
     {L"SPACE", L"play/pause"},   {L"\u2190\u2192", L"seek"},   {L"\u2191\u2193", L"select"},
     {L"ENTER", L"play"},         {L"T", L"sort"},               {L"B", L"playlists"},
-    {L"N/P", L"track"},          {L"+/-", L"volume"},           {L"/", L"filter"},
-    {L"U", L"YouTube"},          {L"?", L"help"},               {L"Q", L"quit"},
+    {L"dd", L"delete"},          {L"C", L"segment"},            {L"N/P", L"track"},
+    {L"+/-", L"volume"},         {L"/", L"filter"},             {L"U", L"YouTube"},
+    {L"?", L"help"},             {L"Q", L"quit"},
 };
 
 const Hint kSearchHints[] = {
@@ -37,6 +38,16 @@ const Hint kUrlHints[] = {
 
 const Hint kDownloadHints[] = {
     {L"DOWNLOADING", L"audio will play when ready"}, {L"Q", L"quit"},
+};
+
+const Hint kDeleteHints[] = {
+    {L"Y", L"delete file"}, {L"N", L"cancel"}, {L"ESC", L"cancel"},
+};
+
+const Hint kSegmentHints[] = {
+    {L"TYPE", L"ss / mm:ss / hh:mm:ss"},
+    {L"ENTER", L"next / set"},
+    {L"ESC", L"cancel"},
 };
 
 std::wstring repeatLabel(RepeatMode m) {
@@ -345,6 +356,39 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
                     Style(theme::textFaint, theme::panelAlt));
 }
 
+void drawSegmentBar(Canvas& c, const App& app, const Rect& b, int y) {
+    Style bg(theme::text, theme::panelAlt);
+    c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
+
+    bool startStage = app.segmentStage == 0;
+    std::wstring label = startStage ? L"START" : L"END";
+    c.text(b.x + 2, y, label,
+           Style(startStage ? theme::accent : theme::accent2, theme::panelAlt, true));
+
+    int qx = b.x + 8;
+    int rightSpace = b.w >= 58 ? 30 : 0;
+    int queryMax = b.w - 2 - 6 - rightSpace;
+    if (queryMax < 4) queryMax = 4;
+
+    if (app.segmentInput.empty()) {
+        c.text(qx, y, elide(L"timestamp (ss, mm:ss, hh:mm:ss)", queryMax),
+               Style(theme::textFaint, theme::panelAlt));
+    } else {
+        c.text(qx, y, elide(app.segmentInput, queryMax),
+               Style(theme::text, theme::panelAlt, true));
+    }
+    std::wstring shown = elide(app.segmentInput, queryMax);
+    int cx = qx + static_cast<int>(shown.size());
+    if (cx >= qx + queryMax) cx = qx + queryMax - 1;
+    c.set(cx, y, glyph::CURSOR, Style(theme::accent, theme::panelAlt));
+
+    if (b.w >= 58) {
+        std::wstring hint =
+            startStage ? L"ENTER next  ESC cancel" : L"ENTER set  ESC cancel";
+        c.textRight(b.x + b.w - 3, y, hint, Style(theme::textFaint, theme::panelAlt));
+    }
+}
+
 void drawPlaylist(Canvas& c, const App& app) {
     const Layout& L = app.layout;
     const Rect& b = L.playlist;
@@ -373,7 +417,9 @@ void drawPlaylist(Canvas& c, const App& app) {
 
     if (L.searchRow >= 0) {
         bool showFilter = (app.searching || !app.query.empty()) && !app.enteringUrl;
-        if (showFilter) {
+        if (app.enteringSegment) {
+            drawSegmentBar(c, app, b, L.searchRow);
+        } else if (showFilter) {
             int y = L.searchRow;
             Style bg(theme::text, theme::panelAlt);
             c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
@@ -648,9 +694,17 @@ void drawModes(Canvas& c, const App& app, const NowGeometry& g, const Rect& b) {
                  true));
     mx += static_cast<int>(rep.size()) + 2;
     std::wstring sh = app.shuffle ? L"SHUFFLE ON" : L"SHUFFLE OFF";
-    if (mx + static_cast<int>(sh.size()) < b.x + b.w - 2)
+    if (mx + static_cast<int>(sh.size()) < b.x + b.w - 2) {
         c.text(mx, g.modeRow, sh,
                Style(app.shuffle ? theme::accent2 : theme::textFaint, theme::panel, true));
+        mx += static_cast<int>(sh.size()) + 2;
+    }
+    if (app.segmentActive) {
+        std::wstring seg = L"LOOP " + formatTime(app.segmentStart) + L"-" +
+                           formatTime(app.segmentEnd);
+        if (mx + static_cast<int>(seg.size()) < b.x + b.w - 2)
+            c.text(mx, g.modeRow, seg, Style(theme::accent2, theme::panel, true));
+    }
 }
 
 void drawUpNext(Canvas& c, const App& app, const NowGeometry& g, const Rect& b, int row) {
@@ -921,7 +975,13 @@ void drawFooter(Canvas& c, const App& app) {
     int y = c.height() - 1;
     if (y <= app.layout.statusRow) return;
     c.fill(0, y, c.width(), 1, L' ', Style(theme::text, theme::bg));
-    if (app.enteringUrl) {
+    if (app.confirmDelete) {
+        drawHints(c, y, kDeleteHints, sizeof(kDeleteHints) / sizeof(kDeleteHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.enteringSegment) {
+        drawHints(c, y, kSegmentHints, sizeof(kSegmentHints) / sizeof(kSegmentHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.enteringUrl) {
         drawHints(c, y, kUrlHints, sizeof(kUrlHints) / sizeof(kUrlHints[0]), 1,
                   c.width() - 1);
     } else if (app.searching || !app.query.empty()) {
@@ -932,6 +992,47 @@ void drawFooter(Canvas& c, const App& app) {
                   c.width() - 1);
     } else {
         drawHints(c, y, kHints, sizeof(kHints) / sizeof(kHints[0]), 1, c.width() - 1);
+    }
+}
+
+void drawDeleteConfirm(Canvas& c, const App& app) {
+    c.dim(0, 0, c.width(), c.height(), 0.82);
+
+    int bw = c.width() - 8;
+    if (bw > 74) bw = 74;
+    if (bw < 40) bw = c.width() - 2;
+    int bh = 10;
+    if (bh > c.height() - 2) bh = c.height() - 2;
+    if (bh < 6) return;
+    int bx = (c.width() - bw) / 2;
+    int by = (c.height() - bh) / 2;
+    if (bx < 0) bx = 0;
+    if (by < 0) by = 0;
+
+    c.fill(bx + 1, by + 1, bw - 2, bh - 2, L' ', Style(theme::text, theme::panel));
+    c.box(bx, by, bw, bh, Style(theme::danger, theme::bg), L"DELETE TRACK",
+          Style(theme::danger, theme::bg, true), L"PERMANENT",
+          Style(theme::textFaint, theme::bg));
+
+    const Track* t = app.deleteTarget();
+    std::wstring title = t ? t->displayTitle() : L"selected track";
+    c.text(bx + 3, by + 2, elide(L"Delete \"" + title + L"\"?", bw - 6),
+           Style(theme::text, theme::panel, true));
+
+    if (bh >= 10 && t) {
+        std::wstring sub = t->displayArtist();
+        if (!t->album.empty()) sub = joinNonEmpty(sub, t->album);
+        c.text(bx + 3, by + 3, elide(sub, bw - 6),
+               Style(theme::textDim, theme::panel));
+        c.text(bx + 3, by + 5, elide(t->path, bw - 6),
+               Style(theme::textFaint, theme::panel));
+        c.text(bx + 3, by + 7, L"This permanently deletes the file.",
+               Style(theme::danger, theme::panel));
+        c.text(bx + 3, by + 8, L"Y delete    N / ESC cancel",
+               Style(theme::accent, theme::panel, true));
+    } else {
+        c.text(bx + 3, by + bh - 2, L"Y delete    N / ESC cancel",
+               Style(theme::accent, theme::panel, true));
     }
 }
 
@@ -991,11 +1092,12 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, lx, y, L"B / F5", L"playlists / rescan", 9);
         drawKeyLine(c, rx, y, L"BAR", L"seek", 9);
         ++y;
-        drawKeyLine(c, lx, y, L"ESC", L"clear filter", 9);
+        drawKeyLine(c, lx, y, L"dd / ESC", L"delete / clear", 9);
         drawKeyLine(c, rx, y, L"WHEEL", L"scroll list", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
         drawKeyLine(c, rx, y, L"U", L"YouTube / Spotify", 9);
+        if (bh >= 18) drawKeyLine(c, lx, y + 1, L"C / X", L"segment / clear", 9);
     } else {
         drawKeyLine(c, lx, y, L"SPACE", L"play / pause", 9);
         ++y;
@@ -1008,7 +1110,7 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
     }
 
-    if (by + bh - 2 > y) {
+    if (bh < 18 && by + bh - 2 > y) {
         std::wstring tip = L"music library: " + app.folder;
         c.text(lx, by + bh - 2, elide(tip, bw - 6), Style(theme::textFaint, theme::panel));
     }
@@ -1079,6 +1181,7 @@ void renderApp(Canvas& canvas, const App& app) {
     if (app.layout.now.valid()) drawNowPlaying(canvas, app);
     drawStatusBar(canvas, app);
     drawFooter(canvas, app);
+    if (app.confirmDelete) drawDeleteConfirm(canvas, app);
     if (app.showHelp) drawHelp(canvas, app);
 }
 

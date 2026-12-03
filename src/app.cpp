@@ -66,6 +66,41 @@ bool defaultSortAscending(SortMode mode) {
     return mode != kSortListened && mode != kSortPlays && mode != kSortRecent;
 }
 
+// Accepts plain seconds ("90"), mm:ss ("1:30") or hh:mm:ss ("1:02:03").
+bool parseTimestamp(const std::wstring& text, double* seconds) {
+    std::wstring value = trimW(text);
+    if (value.empty()) return false;
+
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    for (;;) {
+        size_t colon = value.find(L':', start);
+        parts.push_back(value.substr(start, colon == std::wstring::npos
+                                                ? std::wstring::npos
+                                                : colon - start));
+        if (colon == std::wstring::npos) break;
+        if (parts.size() == 3) return false;  // more than hh:mm:ss
+        start = colon + 1;
+    }
+
+    double total = 0.0;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].empty()) return false;
+        wchar_t* end = NULL;
+        double part = wcstod(parts[i].c_str(), &end);
+        if (end == parts[i].c_str() || end == NULL || *end != 0) return false;
+        if (!(part >= 0.0) || part != part) return false;
+
+        bool last = (i + 1 == parts.size());
+        if (!last && part != std::floor(part)) return false;
+        if (i > 0 && part >= 60.0) return false;
+        total = total * 60.0 + part;
+    }
+
+    *seconds = total;
+    return true;
+}
+
 std::wstring clipboardText() {
 #ifdef _WIN32
     if (!::IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::wstring();
@@ -131,7 +166,13 @@ App::App()
       muted(false),
       searching(false),
       enteringUrl(false),
+      enteringSegment(false),
+      segmentStage(0),
+      segmentActive(false),
+      segmentStart(0.0),
+      segmentEnd(0.0),
       showHelp(false),
+      confirmDelete(false),
       statusTtl(0.0),
       silentMode(false),
       persistConfig(true),
@@ -145,11 +186,14 @@ App::App()
       listenPos_(0.0),
       statsDirty_(false),
       lastStatsSave_(Clock::now()),
+      pendingSegmentStart_(0.0),
       timerSeconds_(0),
       cooldownSeconds_(0),
       sessionStart_(Clock::now()),
       warnedMinute_(false),
-      warnedTenSeconds_(false) {
+      warnedTenSeconds_(false),
+      ddPending_(false),
+      ddAt_(Clock::now()) {
     levels.assign(40, 0.0f);
 }
 
@@ -208,6 +252,14 @@ void App::tick() {
     if (download.finished()) onDownloadFinished();
     updateSpectrum();
     accumulateListening();
+    if (segmentApplies() && !audio.isPaused()) {
+        double pos = audio.position();
+        if (audio.ended() || pos + 0.015 >= segmentEnd) {
+            audio.seek(segmentStart);
+            listenPos_ = audio.position();
+            endHandled_ = false;
+        }
+    }
     if (audio.isLoaded() && !audio.isPaused() && audio.ended() && !endHandled_) {
         endHandled_ = true;
         onTrackEnd();
@@ -232,7 +284,8 @@ void App::tick() {
 void App::draw(Canvas& canvas) {
     canvas.setMono(!colorEnabled_);
     computeLayout(layout, canvas.width(), canvas.height(),
-                  searching || !query.empty() || enteringUrl || download.busy());
+                  searching || !query.empty() || enteringUrl || enteringSegment ||
+                      download.busy());
     ensureVisible();
     renderApp(canvas, *this);
 }
@@ -392,6 +445,13 @@ void App::playIndex(int trackIndex) {
     audio.setVolume(muted ? 0.0f : volume);
     audio.play();
 
+    if (segmentActive && !pathEquals(tracks[trackIndex].path, segmentPath_)) {
+        segmentActive = false;
+        segmentPath_.clear();
+        segmentStart = 0.0;
+        segmentEnd = 0.0;
+    }
+
     current = trackIndex;
     endHandled_ = false;
     notePlay(trackIndex);
@@ -410,6 +470,233 @@ void App::playIndex(int trackIndex) {
     }
 }
 
+void App::openDeleteConfirm() {
+    confirmDelete = false;
+    deletePath.clear();
+
+    if (view.empty() || selected < 0 || selected >= static_cast<int>(view.size())) {
+        setStatus(L"No track selected", 2.0);
+        return;
+    }
+    size_t ti = view[static_cast<size_t>(selected)];
+    if (ti >= tracks.size()) return;
+
+    deletePath = tracks[ti].path;
+    confirmDelete = true;
+    ddPending_ = false;
+    status.clear();
+    statusTtl = 0.0;
+}
+
+void App::deleteConfirmedTrack() {
+    std::wstring path = deletePath;
+    confirmDelete = false;
+    deletePath.clear();
+    if (path.empty()) return;
+
+    int ti = -1;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        if (pathEquals(tracks[i].path, path)) {
+            ti = static_cast<int>(i);
+            break;
+        }
+    }
+    if (ti < 0) {
+        setStatus(L"Track is no longer available", 3.0);
+        return;
+    }
+
+    std::wstring title = tracks[ti].displayTitle();
+    std::wstring fileName = fileNameOf(path);
+
+    bool wasCurrent = (current == ti);
+    bool wasLoaded = wasCurrent && audio.isLoaded();
+    bool wasPlaying = wasLoaded && audio.isPlaying();
+    double wasPosition = wasLoaded ? audio.position() : 0.0;
+
+    // Windows cannot remove a file while the decoder still has it open.
+    if (wasCurrent) {
+        audio.close();
+        current = -1;
+    }
+
+    if (!removeFile(path)) {
+        // Put the track back if another process/permission blocked deletion.
+        if (wasLoaded) {
+            std::string error;
+            if (audio.open(path, &error)) {
+                audio.seek(wasPosition);
+                audio.setVolume(muted ? 0.0f : volume);
+                if (wasPlaying) audio.play();
+                current = ti;
+                listenTrack_ = ti;
+                listenPos_ = audio.position();
+            }
+        } else if (wasCurrent) {
+            current = ti;
+        }
+        setStatus(L"Could not delete " + (fileName.empty() ? title : fileName), 5.0);
+        return;
+    }
+
+    stats_.erase(pathKey(path));
+    statsDirty_ = true;
+
+    if (segmentActive && pathEquals(path, segmentPath_)) {
+        segmentActive = false;
+        segmentPath_.clear();
+        segmentStart = 0.0;
+        segmentEnd = 0.0;
+    }
+
+    if (!wasCurrent && current > ti) current--;
+    history_.clear();
+    listenTrack_ = -1;
+    listenPos_ = 0.0;
+
+    // Keep the selection near the deleted row instead of jumping to the top.
+    std::wstring keepPath;
+    if (!view.empty() && selected >= 0 && selected < static_cast<int>(view.size())) {
+        if (selected + 1 < static_cast<int>(view.size()))
+            keepPath = tracks[view[static_cast<size_t>(selected + 1)]].path;
+        else if (selected > 0)
+            keepPath = tracks[view[static_cast<size_t>(selected - 1)]].path;
+    }
+
+    tracks.erase(tracks.begin() + ti);
+    rebuildView(-2);
+    if (!keepPath.empty()) {
+        for (size_t i = 0; i < view.size(); ++i) {
+            if (pathEquals(tracks[view[i]].path, keepPath)) {
+                selected = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    ensureVisible();
+    setStatus(L"Deleted " + (fileName.empty() ? title : fileName), 3.0);
+}
+
+bool App::segmentApplies() const {
+    return segmentActive && current >= 0 && current < static_cast<int>(tracks.size()) &&
+           pathEquals(tracks[static_cast<size_t>(current)].path, segmentPath_);
+}
+
+int App::trackIndexForPath(const std::wstring& path) const {
+    for (size_t i = 0; i < tracks.size(); ++i)
+        if (pathEquals(tracks[i].path, path)) return static_cast<int>(i);
+    return -1;
+}
+
+void App::openSegmentEntry() {
+    if (view.empty() || selected < 0 || selected >= static_cast<int>(view.size())) {
+        setStatus(L"Select a track first", 2.5);
+        return;
+    }
+    size_t ti = view[static_cast<size_t>(selected)];
+    if (ti >= tracks.size()) return;
+
+    segmentTargetPath_ = tracks[ti].path;
+    enteringSegment = true;
+    segmentStage = 0;
+    segmentInput.clear();
+    pendingSegmentStart_ = 0.0;
+    searching = false;
+    enteringUrl = false;
+    showHelp = false;
+    confirmDelete = false;
+    ddPending_ = false;
+    status.clear();
+    statusTtl = 0.0;
+}
+
+void App::submitSegmentInput() {
+    double value = 0.0;
+    if (!parseTimestamp(segmentInput, &value)) {
+        setStatus(L"Invalid timestamp (use ss, mm:ss or hh:mm:ss)", 4.0);
+        return;
+    }
+
+    int ti = trackIndexForPath(segmentTargetPath_);
+    if (ti < 0) {
+        enteringSegment = false;
+        segmentInput.clear();
+        setStatus(L"Track is no longer available", 3.0);
+        return;
+    }
+    double duration = tracks[static_cast<size_t>(ti)].duration;
+
+    if (segmentStage == 0) {
+        if (duration > 0.0 && value >= duration) {
+            setStatus(L"Start is past the track length (" + formatTime(duration) + L")",
+                      4.0);
+            return;
+        }
+        pendingSegmentStart_ = value;
+        segmentStage = 1;
+        segmentInput.clear();
+        return;
+    }
+
+    if (value <= pendingSegmentStart_) {
+        setStatus(L"End must be after start", 3.0);
+        return;
+    }
+    if (duration > 0.0 && value > duration) {
+        setStatus(L"End is past the track length (" + formatTime(duration) + L")", 4.0);
+        return;
+    }
+
+    enteringSegment = false;
+    segmentInput.clear();
+
+    if (current != ti || !audio.isLoaded()) playIndex(ti);
+    if (current != ti) {
+        segmentActive = false;
+        segmentPath_.clear();
+        return;
+    }
+
+    if (duration <= 0.0) duration = audio.duration();
+    if (duration > 0.0 && value > duration) value = duration;
+    if (duration > 0.0 && pendingSegmentStart_ >= duration) {
+        segmentActive = false;
+        segmentPath_.clear();
+        setStatus(L"Start is past the end of the track", 3.0);
+        return;
+    }
+    if (value <= pendingSegmentStart_) {
+        segmentActive = false;
+        segmentPath_.clear();
+        setStatus(L"Segment is too short for this track", 3.0);
+        return;
+    }
+
+    segmentActive = true;
+    segmentPath_ = tracks[static_cast<size_t>(ti)].path;
+    segmentStart = pendingSegmentStart_;
+    segmentEnd = value;
+    audio.seek(segmentStart);
+    listenPos_ = audio.position();
+    endHandled_ = false;
+    audio.play();
+    setStatus(L"Looping " + formatTime(segmentStart) + L" \u2192 " +
+                  formatTime(segmentEnd) + L" (X clears)",
+              5.0);
+}
+
+void App::clearSegment() {
+    if (!segmentActive) {
+        setStatus(L"No segment set", 2.0);
+        return;
+    }
+    segmentActive = false;
+    segmentPath_.clear();
+    segmentStart = 0.0;
+    segmentEnd = 0.0;
+    setStatus(L"Segment loop cleared", 2.0);
+}
+
 void App::togglePlay() {
     if (current < 0 || !audio.isLoaded()) {
         playSelected();
@@ -418,6 +705,13 @@ void App::togglePlay() {
     if (audio.isPlaying()) {
         audio.pause();
     } else {
+        if (segmentApplies()) {
+            double pos = audio.position();
+            if (audio.ended() || pos < segmentStart || pos >= segmentEnd) {
+                audio.seek(segmentStart);
+                listenPos_ = audio.position();
+            }
+        }
         audio.play();
     }
     endHandled_ = false;
@@ -482,7 +776,12 @@ void App::onTrackEnd() {
 
 void App::seekBy(double delta) {
     if (!audio.isLoaded()) return;
-    audio.seekBy(delta);
+    double target = audio.position() + delta;
+    if (segmentApplies()) {
+        double upper = segmentEnd > segmentStart + 0.05 ? segmentEnd - 0.05 : segmentStart;
+        target = clampd(target, segmentStart, upper);
+    }
+    audio.seek(target);
     listenPos_ = audio.position();
     endHandled_ = false;
     setStatus((delta >= 0 ? L"\u2192 " : L"\u2190 ") + formatTime(audio.position()), 0.9);
@@ -666,6 +965,7 @@ void App::openUrlEntry() {
         return;
     }
     searching = false;
+    enteringSegment = false;
     enteringUrl = true;
     urlInput.clear();
 }
@@ -862,6 +1162,13 @@ const Track* App::currentTrack() const {
     return &tracks[static_cast<size_t>(current)];
 }
 
+const Track* App::deleteTarget() const {
+    if (deletePath.empty()) return NULL;
+    for (size_t i = 0; i < tracks.size(); ++i)
+        if (pathEquals(tracks[i].path, deletePath)) return &tracks[i];
+    return NULL;
+}
+
 std::wstring App::clockText() const {
     int hour = 0;
     int minute = 0;
@@ -884,8 +1191,12 @@ double App::limitRemaining() const {
 // ------------------------------------------------------------------ input ---
 
 void App::handleInput(const InputEvent& ev) {
-    if (ev.type == InputEvent::Resize) return;
+    if (ev.type == InputEvent::Resize) {
+        ddPending_ = false;
+        return;
+    }
     if (ev.type == InputEvent::Mouse) {
+        ddPending_ = false;
         handleMouse(ev);
         return;
     }
@@ -896,18 +1207,57 @@ void App::handleKey(const InputEvent& ev) {
     int vk = ev.key;
     wchar_t ch = ev.ch;
     bool ctrl = ev.ctrl;
+    wchar_t lower = static_cast<wchar_t>(towlower(static_cast<wint_t>(ch)));
 
     if (ctrl && (ch == 3 || vk == L'C')) {
         quit_ = true;
         return;
     }
 
+    bool ddKey = !ctrl && lower == L'd';
+    if (!ddKey) ddPending_ = false;
+
+    if (confirmDelete) {
+        if (lower == L'y' || vk == L'Y' || vk == L'y')
+            deleteConfirmedTrack();
+        else if (lower == L'n' || vk == L'N' || vk == L'n' || vk == VK_ESCAPE) {
+            confirmDelete = false;
+            deletePath.clear();
+            setStatus(L"Delete cancelled", 1.5);
+        }
+        return;
+    }
+
+    if (enteringSegment) {
+        ddPending_ = false;
+        if (vk == VK_ESCAPE) {
+            enteringSegment = false;
+            segmentInput.clear();
+            setStatus(L"Segment entry cancelled", 1.5);
+            return;
+        }
+        if (vk == VK_RETURN) {
+            submitSegmentInput();
+            return;
+        }
+        if (vk == VK_BACK) {
+            if (!segmentInput.empty()) segmentInput.erase(segmentInput.size() - 1);
+            return;
+        }
+        if ((ch >= L'0' && ch <= L'9') || ch == L':' || ch == L'.') {
+            if (segmentInput.size() < 20) segmentInput += ch;
+        }
+        return;
+    }
+
     if (showHelp) {
+        ddPending_ = false;
         showHelp = false;
         return;
     }
 
     if (enteringUrl) {
+        ddPending_ = false;
         if (vk == VK_ESCAPE) {
             enteringUrl = false;
             urlInput.clear();
@@ -933,6 +1283,7 @@ void App::handleKey(const InputEvent& ev) {
     }
 
     if (searching) {
+        ddPending_ = false;
         if (vk == VK_ESCAPE) {
             searching = false;
             query.clear();
@@ -979,7 +1330,26 @@ void App::handleKey(const InputEvent& ev) {
         return;
     }
 
-    wchar_t lower = static_cast<wchar_t>(towlower(static_cast<wint_t>(ch)));
+    if (ddKey) {
+        if (view.empty() || selected < 0 || selected >= static_cast<int>(view.size())) {
+            ddPending_ = false;
+            setStatus(L"No track selected", 2.0);
+            return;
+        }
+        if (ddPending_ && secondsSince(ddAt_) <= 1.5) {
+            ddPending_ = false;
+            openDeleteConfirm();
+        } else {
+            ddPending_ = true;
+            ddAt_ = Clock::now();
+            setStatus(L"Press d again to delete selected track", 1.5);
+        }
+        return;
+    }
+    if (vk == VK_DELETE) {
+        openDeleteConfirm();
+        return;
+    }
 
     if (lower == L'q') {
         quit_ = true;
@@ -995,6 +1365,14 @@ void App::handleKey(const InputEvent& ev) {
     }
     if (lower == L'u') {
         openUrlEntry();
+        return;
+    }
+    if (lower == L'c') {
+        openSegmentEntry();
+        return;
+    }
+    if (lower == L'x') {
+        clearSegment();
         return;
     }
     if (ch == L' ') {
@@ -1097,6 +1475,7 @@ void App::handleKey(const InputEvent& ev) {
 }
 
 void App::handleMouse(const InputEvent& ev) {
+    if (confirmDelete || enteringSegment) return;
     if (showHelp) {
         if (ev.button != 0) showHelp = false;
         return;
@@ -1126,7 +1505,13 @@ void App::handleMouse(const InputEvent& ev) {
         audio.duration() > 0.0) {
         double frac = static_cast<double>(ev.mx - layout.progress.x) /
                       (layout.progress.w > 1 ? layout.progress.w - 1 : 1);
-        audio.seek(frac * audio.duration());
+        double target = frac * audio.duration();
+        if (segmentApplies()) {
+            double upper =
+                segmentEnd > segmentStart + 0.05 ? segmentEnd - 0.05 : segmentStart;
+            target = clampd(target, segmentStart, upper);
+        }
+        audio.seek(target);
         listenPos_ = audio.position();
         endHandled_ = false;
         return;

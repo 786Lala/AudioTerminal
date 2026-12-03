@@ -88,8 +88,16 @@ public:
     std::wstring query;
     bool enteringUrl;
     std::wstring urlInput;
+    bool enteringSegment;
+    int segmentStage;
+    std::wstring segmentInput;
+    bool segmentActive;
+    double segmentStart;
+    double segmentEnd;
     YouTubeDownload download;
     bool showHelp;
+    bool confirmDelete;
+    std::wstring deletePath;
     std::wstring status;
     Clock::time_point statusAt;
     double statusTtl;
@@ -105,6 +113,7 @@ public:
 
     bool statusVisible() const;
     const Track* currentTrack() const;
+    const Track* deleteTarget() const;
     std::wstring clockText() const;
     double totalDuration() const;
 
@@ -129,6 +138,9 @@ private:
     double listenPos_;
     bool statsDirty_;
     Clock::time_point lastStatsSave_;
+    std::wstring segmentPath_;
+    std::wstring segmentTargetPath_;
+    double pendingSegmentStart_;
 
     // Session usage limit and enforced cooldown.
     int timerSeconds_;
@@ -136,6 +148,9 @@ private:
     Clock::time_point sessionStart_;
     bool warnedMinute_;
     bool warnedTenSeconds_;
+
+    bool ddPending_;
+    Clock::time_point ddAt_;
 
     void rescan();
     void rebuildView(int keepTrack = -1);
@@ -145,6 +160,13 @@ private:
     void moveSelection(int delta);
     void playSelected();
     void playIndex(int trackIndex);
+    void openDeleteConfirm();
+    void deleteConfirmedTrack();
+    void openSegmentEntry();
+    void submitSegmentInput();
+    void clearSegment();
+    bool segmentApplies() const;
+    int trackIndexForPath(const std::wstring& path) const;
     void togglePlay();
     void nextTrack(bool autoAdvance);
     void prevTrack();

@@ -412,6 +412,24 @@ int runSelfTest(const Options& opt) {
         ok = false;
     }
 
+    // dd asks for confirmation; N must cancel without deleting the file.
+    app.handleInput(makeKey(L'd', 0));
+    app.handleInput(makeKey(L'd', 0));
+    bool deleteAsked = app.confirmDelete && !app.deletePath.empty();
+    std::wstring deletePath = app.deletePath;
+    if (deleteAsked) {
+        Canvas confirmCanvas;
+        confirmCanvas.resize(122, 40);
+        app.draw(confirmCanvas);
+        printFrame(confirmCanvas, buildFile(L"frame-delete.txt"));
+    }
+    app.handleInput(makeKey(L'n', 0));
+    bool deleteCancelled = !app.confirmDelete && app.deletePath.empty();
+    bool fileStillThere = !deletePath.empty() && pathExists(deletePath);
+    std::printf("delete confirm: %s\n",
+                deleteAsked && deleteCancelled && fileStillThere ? "ok" : "FAILED");
+    if (!deleteAsked || !deleteCancelled || !fileStillThere) ok = false;
+
     // The YouTube URL bar can be opened, typed into and cancelled offline.
     app.handleInput(makeKey(L'u', 0));
     bool urlEntry = app.enteringUrl;
@@ -449,6 +467,51 @@ int runSelfTest(const Options& opt) {
         std::printf("repeat-one: %s\n", looped ? "looped" : "did not loop");
         if (!looped) ok = false;
         app.repeat = kRepeatAll;
+    }
+
+    // Segment entry, timestamp parsing and A-B looping.
+    {
+        app.audio.pause();
+        app.handleInput(makeKey(L'c', 0));
+        bool segEntry = app.enteringSegment;
+        const wchar_t* startText = L"0";
+        for (const wchar_t* p = startText; *p; ++p) app.handleInput(makeKey(0, *p));
+        app.handleInput(makeKey(VK_RETURN, 0));
+        const wchar_t* endText = L"0.2";
+        for (const wchar_t* p = endText; *p; ++p) app.handleInput(makeKey(0, *p));
+        app.handleInput(makeKey(VK_RETURN, 0));
+
+        bool segSet = app.segmentActive && app.segmentStart == 0.0 &&
+                      app.segmentEnd > 0.19 && app.segmentEnd < 0.21;
+        if (segSet) {
+            double minPos = 999.0;
+            double maxPos = 0.0;
+            for (int i = 0; i < 40; ++i) {
+                app.tick();
+                sleepMs(20);
+                double pos = app.audio.position();
+                if (pos < minPos) minPos = pos;
+                if (pos > maxPos) maxPos = pos;
+            }
+            bool looped = app.segmentActive && maxPos < 0.5 && minPos < 0.15;
+            std::printf("segment loop: %s (%.2f-%.2f)\n", looped ? "ok" : "FAILED",
+                        minPos, maxPos);
+            if (!looped) ok = false;
+        } else {
+            std::printf("FAIL: segment entry did not set the loop\n");
+            ok = false;
+        }
+
+        app.handleInput(makeKey(L'x', 0));
+        if (app.segmentActive) {
+            std::printf("FAIL: segment did not clear\n");
+            ok = false;
+        }
+        app.audio.pause();
+        if (!segEntry) {
+            std::printf("FAIL: C did not open segment entry\n");
+            ok = false;
+        }
     }
 
     // Silent fallback sanity: no device still reports a duration and clock.

@@ -192,6 +192,9 @@ or on Linux:
 | `Shift+T` | Reverse the current sort direction |
 | `B` | Cycle the library and downloaded playlist sections |
 | `Shift+B` | Cycle playlist sections backwards |
+| `dd` / `Delete` | Delete the selected track file (asks for confirmation) |
+| `C` | Set a start/end timestamp segment and loop it |
+| `X` | Clear the active segment loop |
 | `/` | Filter by title, artist or album |
 | `U` | Download a YouTube link/playlist or Spotify playlist/album |
 | `ESC` | Clear the filter |
@@ -208,6 +211,29 @@ deletes, and `↑` `↓` still browse the results.
 - Mouse wheel scrolls the playlist.
 - Click the progress bar to seek.
 - Click the volume gauge in the status bar to set the level.
+
+## Segment loop (A-B repeat)
+
+Select a track and press `C`, then enter a start and end timestamp. For example:
+
+```
+START 1:10    ->    END 1:45
+```
+
+Accepted forms:
+
+- `90` — 90 seconds
+- `1:30` — 1 minute 30 seconds
+- `1:02:03` — 1 hour, 2 minutes, 3 seconds
+- Decimals such as `1:30.5` work in the seconds field
+
+Press `ENTER` after each value. When both are valid, MiniTune starts playback at
+the start point and repeats that segment until `X` is pressed. The now-playing
+panel shows `LOOP 1:10-1:45` while it is active.
+
+The segment belongs to the selected track. It is cleared automatically when a
+different track starts or when the track is deleted. Seeking with `←`/`→` or
+the progress bar stays inside the active segment.
 
 ## YouTube and Spotify downloads
 
@@ -396,10 +422,12 @@ or on Linux:
 
 The self-test scans the folder, checks that playback advances, that listening
 time is recorded, that sort modes cycle, that timer options parse, that playlist
-folders are discovered, that the visualizer sees signal, that seeking and
-pausing work, that filtering finds matches, that tracks auto-advance and that
-repeat-one loops. It writes
-`build/frame1.txt` … `build/frame6.txt` in plain text at several terminal sizes.
+folders are discovered, that the delete confirmation can be cancelled, that the
+segment loop parses timestamps and stays inside its range, that the visualizer
+sees signal, that seeking and pausing work, that filtering finds matches, that
+tracks auto-advance and that repeat-one loops. It writes
+`build/frame1.txt` … `build/frame6.txt` and `build/frame-delete.txt` in plain
+text at several terminal sizes.
 
 `--snapshot 80x24` renders the current state without opening an audio device or
 taking over the console, which is handy for checking layout changes.
@@ -415,6 +443,8 @@ taking over the console, which is handy for checking layout changes.
 - A download runs in the background; quitting MiniTune terminates it. Large
   playlists can take a long time and are only reported by a spinner/elapsed
   timer, not per-item progress.
+- `dd` / `Delete` removes the actual file permanently; there is no recycle-bin
+  or undo. Deleting the currently playing track stops playback.
 - On Linux the URL bar relies on the terminal's own paste shortcut; MiniTune
   does not read the X11/Wayland clipboard itself.
 - Very long file names and wide (CJK) glyphs are truncated by code unit, not by
