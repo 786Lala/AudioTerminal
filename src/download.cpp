@@ -532,6 +532,10 @@ void YouTubeDownload::stop() {
         ::DeleteFileW(resultFile_.c_str());
         resultFile_.clear();
     }
+    if (!m3uFile_.empty()) {
+        ::DeleteFileW(m3uFile_.c_str());
+        m3uFile_.clear();
+    }
     if (phase_ == kDownloadRunning) phase_ = kDownloadIdle;
 }
 
@@ -560,6 +564,45 @@ void YouTubeDownload::poll() {
             if (launchDownload()) return;
         }
         failAfterRecovery();
+        return;
+    }
+
+    if (spotify_) {
+        std::vector<std::wstring> lines;
+        readFileLines(m3uFile_, lines);
+        std::wstring m3uDir = directoryOf(m3uFile_);
+        ::DeleteFileW(m3uFile_.c_str());
+
+        std::vector<std::wstring> good;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::wstring line = lines[i];
+            if (line.empty() || line[0] == L'#') continue;
+            std::wstring path = line;
+            if (!pathExists(path)) path = joinPath(outputDir_, line);
+            if (!pathExists(path)) path = joinPath(m3uDir, line);
+            if (pathExists(path)) good.push_back(path);
+        }
+
+        if (!good.empty()) {
+            results_ = good;
+            result_ = good.back();
+            error_.clear();
+            phase_ = kDownloadDone;
+            return;
+        }
+
+        if (exitedOk) {
+            phase_ = kDownloadFailed;
+            error_ = L"spotdl did not report any downloaded tracks";
+            return;
+        }
+
+        std::wstring detail = lastLine(errLog_);
+        if (detail.empty()) detail = lastLine(outLog_);
+        if (detail.empty() && code != 0)
+            detail = L"spotdl exited with code " + intToW(code);
+        phase_ = kDownloadFailed;
+        error_ = friendlyError(detail);
         return;
     }
 
@@ -611,6 +654,7 @@ void YouTubeDownload::reset() {
     results_.clear();
     error_.clear();
     playlist_ = false;
+    spotify_ = false;
 }
 
 double YouTubeDownload::elapsed() const {
