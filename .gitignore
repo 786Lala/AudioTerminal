@@ -8,7 +8,7 @@ obj/
 *.pdb
 *.ilk
 *.log
-
+music/
 # Editor / OS
 .vscode/
 .idea/

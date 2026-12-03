@@ -3,7 +3,11 @@
 A music player for the terminal on Windows and Linux: a full-screen playlist, a
 live spectrum visualizer, mouse support and real audio playback, all in one
 small C++ executable. Paste a YouTube link and MiniTune fetches the audio, adds
-it to the playlist and starts playing it.
+it to the playlist and starts playing it. Paste a playlist link instead and it
+downloads every track into its own playlist section. MiniTune also remembers
+how long you have listened to each track and how many times it was played, and
+can sort the playlist by listening time, play count, title, artist, duration
+or recency.
 
 ```
  ♪ MINITUNE v1.0   · D:\Music                                                                         01:42 TOTAL  03:38
@@ -150,7 +154,9 @@ or on Linux:
 | `--yt-dlp PATH` | Use a specific `yt-dlp` executable |
 | `--no-color` | Monochrome rendering |
 | `--no-audio` | Silent mode: the player runs on a clock without a device |
-| `--no-config` | Do not read or write the saved settings file |
+| `--no-config` | Do not read or write saved settings or listening history |
+| `--timer MIN` | Close after MIN minutes of use (`90s`, `5m`, `1h` also work; 0 disables) |
+| `--cooldown MIN` | After the timer fires, refuse to start for MIN minutes |
 | `--snapshot [WxH]` | Render one frame to `build/frame.txt` and exit |
 | `--size WxH` | Frame size for `--snapshot` (default `122x40`) |
 | `--self-test` | Scan, play, seek, filter, auto-advance; writes sample frames |
@@ -172,8 +178,12 @@ or on Linux:
 | `M` | Mute |
 | `S` | Shuffle |
 | `R` | Repeat off → all → one |
+| `T` | Cycle playlist order (title, artist, duration, listened, plays, recent) |
+| `Shift+T` | Reverse the current sort direction |
+| `B` | Cycle the library and downloaded playlist sections |
+| `Shift+B` | Cycle playlist sections backwards |
 | `/` | Filter by title, artist or album |
-| `U` | Download from a YouTube link |
+| `U` | Download a YouTube link or playlist |
 | `ESC` | Clear the filter |
 | `F5` | Rescan the music folder |
 | `?` or `F1` | Help overlay |
@@ -194,9 +204,15 @@ deletes, and `↑` `↓` still browse the results.
 Press `U`, paste a link, and press `ENTER`:
 
 1. MiniTune runs `yt-dlp` in the background, so the player stays responsive.
-2. The audio is converted to MP3 with `ffmpeg` and written to the music folder
-   as `<title> [<video id>].mp3`.
-3. The library is rescanned, the new track is selected, and playback starts.
+2. A single video is converted to MP3 with `ffmpeg` and written to the music
+   folder as `<title> [<video id>].mp3`.
+3. A playlist link (`.../playlist?list=...`, or any URL containing `list=`) is
+   downloaded in full. Each item is written under a folder named after the
+   playlist: `<playlist title>/<index> - <title> [<video id>].mp3`.
+4. The library is rescanned, the new tracks are selected, and playback starts.
+
+Playlist downloads use `--ignore-errors`, so one private or deleted item does
+not stop the rest. The completed tracks are still imported.
 
 `Ctrl+V` pastes the clipboard into the URL bar on Windows. On Linux use your
 terminal's paste shortcut (usually `Ctrl+Shift+V` or right-click) after pressing
@@ -215,6 +231,26 @@ runs.
 
 Downloading from third-party sites is subject to those sites' terms of service.
 
+## Playlists
+
+A downloaded playlist becomes its own section. Press `B` to cycle through the
+library and the downloaded playlists:
+
+```
+Library (all tracks) -> Playlist 1 -> Playlist 2 -> ... -> Library
+```
+
+`Shift+B` cycles backwards. The playlist panel title shows the active playlist
+name, and the track count, filter and sort apply only to that section. Playlist
+downloads are named with their index prefix, so the default order matches the
+original playlist order.
+
+A playlist section is a folder containing a `.minitune-playlist` marker.
+MiniTune creates the marker when a playlist download finishes. Deleting the
+folder removes the section on the next scan. Playlist folders are discovered
+under the scanned music folder; a custom `--download-dir` outside the library
+is still played, but may not appear as a section.
+
 ## Formats and metadata
 
 `mp3`, `wav`, `flac`, `ogg` and `oga` are decoded through miniaudio, which
@@ -224,16 +260,76 @@ Tags are read from ID3v2 (2.2/2.3/2.4) and ID3v1 for MP3 files. For other
 formats, and for files without tags, the title is taken from the file name;
 `Artist - Title.ext` and a leading track number such as `03. ` are recognised.
 
+## Listening history
+
+MiniTune keeps a per-track history: total time actually played, play count and
+the last time the track was started. The playlist shows the total listening
+time in its own column when the window is wide enough, and the now-playing
+panel shows `LISTENED 12:34 · 5 PLAYS` under the artist. Seeks and pauses are
+not counted; only real playback progress is.
+
+Press `T` to cycle the playlist order:
+
+```
+Default order -> Title A-Z -> Artist A-Z -> Shortest first ->
+Most listened -> Most played -> Recently played -> Default order
+```
+
+`Shift+T` reverses the current direction (for example `Most listened` becomes
+`Least listened`). The active order is shown in the playlist header.
+
+History is flushed every 20 seconds and again when the player exits, so an
+unexpected crash loses at most a few seconds.
+
+## Session timer and cooldown
+
+`--timer MIN` limits how long the player may stay open. A bare number is
+minutes; suffixes also work (`--timer 90s`, `--timer 45m`, `--timer 1h`). The
+status bar shows `LIMIT mm:ss`, turns amber under five minutes and red under
+one minute, and shows one-minute / ten-second warnings.
+
+When the limit is reached, MiniTune saves settings and listening history, exits,
+and writes a cooldown marker. If `--cooldown MIN` is set (also accepting
+suffixes), the next launch during that period exits immediately with:
+
+```
+MiniTune is cooling down. Try again in 04:32.
+```
+
+After the cooldown expires the player starts normally. `--timer 0` or
+`--cooldown 0` disables that part. Both values are saved in `config.ini`; a
+command-line value overrides the saved one for that run.
+
+The timer counts wall-clock time while MiniTune is open, not just playback. The
+cooldown marker is checked even with `--no-config`, so the break cannot be
+skipped by ignoring settings.
+
 ## Saved settings
 
-Volume, repeat mode and shuffle are saved to:
+Volume, repeat mode, shuffle, the current sort order and the timer/cooldown
+settings are saved to:
 
 ```
 Windows:  %APPDATA%\MiniTune\config.ini
 Linux:    $XDG_CONFIG_HOME/MiniTune/config.ini  (usually ~/.config/MiniTune/config.ini)
 ```
 
-Use `--no-config` to start from defaults and leave the file untouched.
+Listening history and the active cooldown marker are stored beside it:
+
+```
+Windows:  %APPDATA%\MiniTune\listening.dat
+          %APPDATA%\MiniTune\cooldown.dat
+Linux:    $XDG_CONFIG_HOME/MiniTune/listening.dat
+          $XDG_CONFIG_HOME/MiniTune/cooldown.dat
+```
+
+The listening file is UTF-8 text and uses the same format on Windows and Linux;
+entries are keyed by the track's absolute path, so a library copied to a
+different disk or mount point starts a fresh history. `cooldown.dat` only exists
+while a cooldown is active or about to be enforced.
+
+Use `--no-config` to start from defaults and leave the settings and listening
+files untouched.
 
 ## Layout
 
@@ -243,7 +339,8 @@ src/app.cpp/.h      player state, scanning, transport, input, config
 src/ui.cpp/.h       layout, panels, progress bar, visualizer, help overlay
 src/audio.cpp/.h    miniaudio device + decoder, silent clock fallback
 src/fft.cpp/.h      1024-point FFT and 40-band spectrum analyser
-src/track.cpp/.h    recursive scan, ID3 tags, filename parsing
+src/track.cpp/.h    recursive scan, ID3 tags, filename parsing, listening store,
+                    playlist discovery
 src/platform.cpp    cross-platform paths, UTF-8, files, clock, sleep
 src/download.h      shared YouTube downloader interface
 src/download.cpp    Windows downloader (yt-dlp child process)
@@ -280,9 +377,11 @@ or on Linux:
 ./build/minitune --self-test
 ```
 
-The self-test scans the folder, checks that playback advances, that the
-visualizer sees signal, that seeking and pausing work, that filtering finds
-matches, that tracks auto-advance and that repeat-one loops. It writes
+The self-test scans the folder, checks that playback advances, that listening
+time is recorded, that sort modes cycle, that timer options parse, that playlist
+folders are discovered, that the visualizer sees signal, that seeking and
+pausing work, that filtering finds matches, that tracks auto-advance and that
+repeat-one loops. It writes
 `build/frame1.txt` … `build/frame6.txt` in plain text at several terminal sizes.
 
 `--snapshot 80x24` renders the current state without opening an audio device or
@@ -294,7 +393,9 @@ taking over the console, which is handy for checking layout changes.
 - ID3 tags are read for MP3 only; FLAC/OGG metadata is ignored.
 - YouTube downloads need external `yt-dlp` and `ffmpeg`; if either is missing
   the status bar explains what to install.
-- A download runs in the background; quitting MiniTune terminates it.
+- A download runs in the background; quitting MiniTune terminates it. Large
+  playlists can take a long time and are only reported by a spinner/elapsed
+  timer, not per-item progress.
 - On Linux the URL bar relies on the terminal's own paste shortcut; MiniTune
   does not read the X11/Wayland clipboard itself.
 - Very long file names and wide (CJK) glyphs are truncated by code unit, not by

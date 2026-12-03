@@ -1,8 +1,9 @@
 #include "app.h"
 
 #include <cstdio>
-#include <cwchar>
 #include <cstdlib>
+#include <ctime>
+#include <cwchar>
 
 namespace mt {
 
@@ -10,6 +11,58 @@ namespace {
 
 double secondsSince(const Clock::time_point& tp) {
     return std::chrono::duration<double>(Clock::now() - tp).count();
+}
+
+double nowEpoch() { return static_cast<double>(std::time(NULL)); }
+
+// Small one-value state files (currently the cooldown deadline).
+bool readEpochFile(const std::wstring& path, double* value) {
+    FILE* f = wfopenW(path, L"rb");
+    if (!f) return false;
+    char buf[64];
+    bool ok = std::fgets(buf, sizeof(buf), f) != NULL;
+    std::fclose(f);
+    if (!ok) return false;
+    char* end = NULL;
+    double v = std::strtod(buf, &end);
+    if (end == buf) return false;
+    *value = v;
+    return true;
+}
+
+bool writeEpochFile(const std::wstring& path, double value) {
+    FILE* f = wfopenW(path, L"wb");
+    if (!f) return false;
+    bool ok = std::fprintf(f, "%.0f\n", value) > 0;
+    std::fclose(f);
+    return ok;
+}
+
+// Marks a folder as a downloaded playlist so the scanner can expose it in the
+// playlist section. The folder name (the sanitised playlist title) is enough
+// for display, so the file content is only a hint.
+void writePlaylistMarker(const std::wstring& dir) {
+    if (dir.empty()) return;
+    FILE* f = wfopenW(joinPath(dir, L".minitune-playlist"), L"wb");
+    if (!f) return;
+    std::string name = wideToUtf8(fileNameOf(dir));
+    if (!name.empty()) std::fwrite(name.data(), 1, name.size(), f);
+    std::fwrite("\n", 1, 1, f);
+    std::fclose(f);
+}
+
+// Natural, case-insensitive comparison returning -1/0/1.
+int compareText(const std::wstring& a, const std::wstring& b) {
+    if (naturalLess(a, b)) return -1;
+    if (naturalLess(b, a)) return 1;
+    return 0;
+}
+
+int compareNumber(double a, double b) { return a < b ? -1 : (a > b ? 1 : 0); }
+
+// Sensible initial direction for each sort mode.
+bool defaultSortAscending(SortMode mode) {
+    return mode != kSortListened && mode != kSortPlays && mode != kSortRecent;
 }
 
 std::wstring clipboardText() {
@@ -45,12 +98,34 @@ std::wstring clipboardText() {
 
 }  // namespace
 
+std::wstring sortModeLabel(SortMode mode, bool ascending) {
+    switch (mode) {
+        case kSortTitle:
+            return ascending ? L"Title A-Z" : L"Title Z-A";
+        case kSortArtist:
+            return ascending ? L"Artist A-Z" : L"Artist Z-A";
+        case kSortDuration:
+            return ascending ? L"Shortest first" : L"Longest first";
+        case kSortListened:
+            return ascending ? L"Least listened" : L"Most listened";
+        case kSortPlays:
+            return ascending ? L"Fewest played" : L"Most played";
+        case kSortRecent:
+            return ascending ? L"Oldest played" : L"Recently played";
+        default:
+            return ascending ? L"Default order" : L"Default reversed";
+    }
+}
+
 App::App()
     : selected(0),
       current(-1),
       scroll(0),
       shuffle(false),
       repeat(kRepeatAll),
+      sortMode(kSortDefault),
+      sortAscending(true),
+      activePlaylist(-1),
       volume(0.72f),
       muted(false),
       searching(false),
@@ -59,10 +134,21 @@ App::App()
       statusTtl(0.0),
       silentMode(false),
       persistConfig(true),
+      cooldownBlocked(false),
+      timeLimitHit(false),
       quit_(false),
       endHandled_(false),
       colorEnabled_(true),
-      rngState_(1) {
+      rngState_(1),
+      listenTrack_(-1),
+      listenPos_(0.0),
+      statsDirty_(false),
+      lastStatsSave_(Clock::now()),
+      timerSeconds_(0),
+      cooldownSeconds_(0),
+      sessionStart_(Clock::now()),
+      warnedMinute_(false),
+      warnedTenSeconds_(false) {
     levels.assign(40, 0.0f);
 }
 
@@ -80,6 +166,23 @@ bool App::init(const Options& options) {
     if (options.loadConfig) loadConfig();
     if (options.volume >= 0.0f) volume = static_cast<float>(clampd(options.volume, 0.0, 1.0));
 
+    if (options.timerSeconds >= 0) timerSeconds_ = options.timerSeconds;
+    if (options.cooldownSeconds >= 0) cooldownSeconds_ = options.cooldownSeconds;
+    timerSeconds_ = clampi(timerSeconds_, 0, 7 * 24 * 3600);
+    cooldownSeconds_ = clampi(cooldownSeconds_, 0, 7 * 24 * 3600);
+
+    // A previous session may have hit its limit; do not start until the break
+    // has elapsed.
+    if (!options.ignoreCooldown && checkCooldown()) {
+        quit_ = true;
+        return true;
+    }
+    sessionStart_ = Clock::now();
+    warnedMinute_ = false;
+    warnedTenSeconds_ = false;
+
+    if (options.loadConfig) loadStats();
+
     audio.init(options.audio);
     silentMode = !audio.hasDevice();
     audio.setVolume(muted ? 0.0f : volume);
@@ -91,7 +194,10 @@ bool App::init(const Options& options) {
 
 void App::shutdown() {
     download.stop();
-    if (persistConfig) saveConfig();
+    if (!cooldownBlocked) {
+        if (persistConfig) saveConfig();
+        saveStats();
+    }
     audio.shutdown();
 }
 
@@ -99,9 +205,25 @@ void App::tick() {
     download.poll();
     if (download.finished()) onDownloadFinished();
     updateSpectrum();
+    accumulateListening();
     if (audio.isLoaded() && !audio.isPaused() && audio.ended() && !endHandled_) {
         endHandled_ = true;
         onTrackEnd();
+    }
+    // Keep the history on disk close to current without writing every frame.
+    if (statsDirty_ && secondsSince(lastStatsSave_) >= 20.0) saveStats();
+
+    if (timerActive() && !timeLimitHit) {
+        double left = limitRemaining();
+        if (timerSeconds_ > 60 && !warnedMinute_ && left <= 60.0) {
+            warnedMinute_ = true;
+            setStatus(L"1 minute left", 4.0);
+        }
+        if (timerSeconds_ > 10 && !warnedTenSeconds_ && left <= 10.0) {
+            warnedTenSeconds_ = true;
+            setStatus(L"10 seconds left", 4.0);
+        }
+        if (left <= 0.0) beginCooldown();
     }
 }
 
@@ -120,14 +242,28 @@ void App::rescan() {
     // tracks are added or removed.
     std::wstring keepCurrent;
     std::wstring keepSelected;
+    std::wstring keepPlaylist;
     if (current >= 0 && current < static_cast<int>(tracks.size()))
         keepCurrent = tracks[static_cast<size_t>(current)].path;
     if (selected >= 0 && selected < static_cast<int>(view.size()) &&
         view[static_cast<size_t>(selected)] < tracks.size())
         keepSelected = tracks[view[static_cast<size_t>(selected)]].path;
+    if (activePlaylist >= 0 && activePlaylist < static_cast<int>(playlists.size()))
+        keepPlaylist = playlists[static_cast<size_t>(activePlaylist)].path;
 
     scanError.clear();
-    scanMusic(folder, tracks, &scanError);
+    scanMusic(folder, tracks, &scanError, &playlists);
+    applyStats();
+
+    activePlaylist = -1;
+    if (!keepPlaylist.empty()) {
+        for (size_t i = 0; i < playlists.size(); ++i) {
+            if (pathEquals(playlists[i].path, keepPlaylist)) {
+                activePlaylist = static_cast<int>(i);
+                break;
+            }
+        }
+    }
 
     current = -1;
     int preferred = keepSelected.empty() ? -1 : -2;
@@ -147,16 +283,54 @@ void App::rebuildView(int keepTrack) {
             keepTrack = current;
     }
 
+    const std::wstring* playlistRoot = NULL;
+    if (activePlaylist >= 0 && activePlaylist < static_cast<int>(playlists.size()))
+        playlistRoot = &playlists[static_cast<size_t>(activePlaylist)].path;
+
     view.clear();
     for (size_t i = 0; i < tracks.size(); ++i) {
-        if (query.empty()) {
-            view.push_back(i);
-            continue;
-        }
         const Track& t = tracks[i];
-        if (containsNoCase(t.displayTitle(), query) || containsNoCase(t.displayArtist(), query) ||
-            containsNoCase(t.album, query))
-            view.push_back(i);
+        if (!query.empty() && !containsNoCase(t.displayTitle(), query) &&
+            !containsNoCase(t.displayArtist(), query) && !containsNoCase(t.album, query))
+            continue;
+        if (playlistRoot && !pathIsInside(t.path, *playlistRoot)) continue;
+        view.push_back(i);
+    }
+
+    if (sortMode == kSortDefault) {
+        if (!sortAscending) std::reverse(view.begin(), view.end());
+    } else {
+        std::stable_sort(view.begin(), view.end(), [this](size_t a, size_t b) {
+            const Track& ta = tracks[a];
+            const Track& tb = tracks[b];
+            int c = 0;
+            switch (sortMode) {
+                case kSortTitle:
+                    c = compareText(ta.displayTitle(), tb.displayTitle());
+                    break;
+                case kSortArtist:
+                    c = compareText(ta.displayArtist(), tb.displayArtist());
+                    if (c == 0) c = compareText(ta.displayTitle(), tb.displayTitle());
+                    break;
+                case kSortDuration:
+                    c = compareNumber(ta.duration, tb.duration);
+                    break;
+                case kSortListened:
+                    c = compareNumber(ta.listened, tb.listened);
+                    break;
+                case kSortPlays:
+                    c = compareNumber(ta.playCount, tb.playCount);
+                    break;
+                case kSortRecent:
+                    c = compareNumber(ta.lastPlayed, tb.lastPlayed);
+                    break;
+                default:
+                    break;
+            }
+            // Equal values keep the natural path order regardless of direction.
+            if (c == 0) return naturalLess(ta.path, tb.path);
+            return sortAscending ? c < 0 : c > 0;
+        });
     }
 
     selected = 0;
@@ -218,6 +392,9 @@ void App::playIndex(int trackIndex) {
 
     current = trackIndex;
     endHandled_ = false;
+    notePlay(trackIndex);
+    listenTrack_ = trackIndex;
+    listenPos_ = audio.position();
 
     if (history_.empty() || history_.back() != trackIndex) {
         history_.push_back(trackIndex);
@@ -278,6 +455,7 @@ void App::prevTrack() {
 void App::onTrackEnd() {
     if (repeat == kRepeatOne) {
         audio.seek(0.0);
+        listenPos_ = 0.0;
         audio.play();
         endHandled_ = false;
         return;
@@ -296,12 +474,14 @@ void App::onTrackEnd() {
     }
     audio.pause();
     audio.seek(0.0);
+    listenPos_ = 0.0;
     setStatus(L"Playlist finished", 3.0);
 }
 
 void App::seekBy(double delta) {
     if (!audio.isLoaded()) return;
     audio.seekBy(delta);
+    listenPos_ = audio.position();
     endHandled_ = false;
     setStatus((delta >= 0 ? L"\u2192 " : L"\u2190 ") + formatTime(audio.position()), 0.9);
 }
@@ -329,6 +509,36 @@ void App::cycleRepeat() {
     repeat = static_cast<RepeatMode>((static_cast<int>(repeat) + 1) % 3);
     const wchar_t* names[3] = {L"Repeat off", L"Repeat all", L"Repeat one"};
     setStatus(names[repeat], 1.5);
+}
+
+void App::cycleSort(bool reverse) {
+    if (reverse) {
+        sortAscending = !sortAscending;
+    } else {
+        sortMode = static_cast<SortMode>((static_cast<int>(sortMode) + 1) % kSortCount);
+        sortAscending = defaultSortAscending(sortMode);
+    }
+    rebuildView();
+    setStatus(L"Sort: " + sortModeLabel(sortMode, sortAscending), 2.0);
+}
+
+void App::cyclePlaylist(bool reverse) {
+    if (playlists.empty()) {
+        setStatus(L"No downloaded playlists yet", 3.0);
+        return;
+    }
+
+    int count = static_cast<int>(playlists.size());
+    if (activePlaylist < -1) activePlaylist = -1;
+    activePlaylist += reverse ? -1 : 1;
+    if (activePlaylist < -1) activePlaylist = count - 1;
+    if (activePlaylist >= count) activePlaylist = -1;
+
+    rebuildView();
+    if (activePlaylist >= 0)
+        setStatus(L"Playlist: " + playlists[static_cast<size_t>(activePlaylist)].name, 3.0);
+    else
+        setStatus(L"Library: all tracks", 2.5);
 }
 
 int App::randomTrack() {
@@ -363,6 +573,85 @@ void App::updateSpectrum() {
     }
 }
 
+// Converts real playback progress into listening time. Seeks and track
+// changes reset the baseline instead of being counted as listening.
+void App::accumulateListening() {
+    if (current < 0 || current >= static_cast<int>(tracks.size()) || !audio.isLoaded()) {
+        listenTrack_ = current;
+        listenPos_ = 0.0;
+        return;
+    }
+
+    double pos = audio.position();
+    if (listenTrack_ != current || pos + 1.0 < listenPos_) {
+        listenTrack_ = current;
+        listenPos_ = pos;
+        return;
+    }
+
+    if (audio.isPlaying()) {
+        double delta = pos - listenPos_;
+        if (delta > 0.0 && delta <= 5.0) {
+            Track& t = tracks[static_cast<size_t>(current)];
+            t.listened += delta;
+            ListenStat& stat = stats_[pathKey(t.path)];
+            stat.path = t.path;
+            stat.seconds = t.listened;
+            stat.plays = t.playCount;
+            stat.lastPlayed = t.lastPlayed;
+            statsDirty_ = true;
+        }
+    }
+    listenPos_ = pos;
+}
+
+void App::notePlay(int trackIndex) {
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size())) return;
+    Track& t = tracks[static_cast<size_t>(trackIndex)];
+    t.playCount += 1;
+    t.lastPlayed = nowEpoch();
+
+    ListenStat& stat = stats_[pathKey(t.path)];
+    stat.path = t.path;
+    stat.seconds = t.listened;
+    stat.plays = t.playCount;
+    stat.lastPlayed = t.lastPlayed;
+    statsDirty_ = true;
+}
+
+void App::applyStats() {
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        std::map<std::wstring, ListenStat>::const_iterator it =
+            stats_.find(pathKey(tracks[i].path));
+        if (it == stats_.end()) continue;
+        tracks[i].listened = it->second.seconds;
+        tracks[i].playCount = it->second.plays;
+        tracks[i].lastPlayed = it->second.lastPlayed;
+    }
+}
+
+void App::loadStats() {
+    std::vector<ListenStat> list;
+    if (!loadListenStats(statsPath(), list)) return;
+    for (size_t i = 0; i < list.size(); ++i) stats_[pathKey(list[i].path)] = list[i];
+}
+
+void App::saveStats() {
+    lastStatsSave_ = Clock::now();
+    if (!persistConfig || !statsDirty_) {
+        statsDirty_ = false;
+        return;
+    }
+
+    std::vector<ListenStat> list;
+    list.reserve(stats_.size());
+    for (std::map<std::wstring, ListenStat>::const_iterator it = stats_.begin();
+         it != stats_.end(); ++it)
+        list.push_back(it->second);
+    saveListenStats(statsPath(), list);
+    statsDirty_ = false;
+}
+
 void App::setStatus(const std::wstring& text, double ttl) {
     status = text;
     statusAt = Clock::now();
@@ -386,7 +675,7 @@ void App::submitUrl() {
                             (url[0] == L'\'' && url[url.size() - 1] == L'\'')))
         url = trimW(url.substr(1, url.size() - 2));
     if (url.empty()) {
-        setStatus(L"Paste a YouTube link first", 3.0);
+        setStatus(L"Paste a YouTube link or playlist first", 3.0);
         return;
     }
     bool looksLikeLink = url.find(L"://") != std::wstring::npos ||
@@ -401,7 +690,10 @@ void App::submitUrl() {
         return;
     }
 
-    if (!download.start(url, downloadDir_)) {
+    bool playlist = containsNoCase(url, L"list=") ||
+                    containsNoCase(url, L"/playlist") ||
+                    containsNoCase(url, L"/sets/");
+    if (!download.start(url, downloadDir_, playlist)) {
         std::wstring err = download.errorText();
         download.reset();
         setStatus(err.empty() ? L"Could not start the download" : err, 8.0);
@@ -409,12 +701,15 @@ void App::submitUrl() {
     }
     enteringUrl = false;
     urlInput.clear();
-    setStatus(L"Downloading audio from YouTube ...", 2.5);
+    setStatus(playlist ? L"Downloading playlist from YouTube ..."
+                       : L"Downloading audio from YouTube ...",
+              2.5);
 }
 
 void App::onDownloadFinished() {
     bool failed = download.phase() == kDownloadFailed;
-    std::wstring file = download.resultPath();
+    bool playlistDownload = download.isPlaylist();
+    std::vector<std::wstring> files = download.resultPaths();
     std::wstring err = download.errorText();
     download.reset();
 
@@ -422,45 +717,108 @@ void App::onDownloadFinished() {
         setStatus(L"Download failed: " + (err.empty() ? L"unknown error" : err), 8.0);
         return;
     }
-
-    rescan();
-
-    int index = -1;
-    for (size_t i = 0; i < tracks.size(); ++i) {
-        if (pathEquals(tracks[i].path, file)) {
-            index = static_cast<int>(i);
-            break;
-        }
-    }
-    if (index < 0 && !file.empty()) {
-        std::wstring name = fileNameOf(file);
-        for (size_t i = 0; i < tracks.size(); ++i) {
-            if (pathEquals(fileNameOf(tracks[i].path), name)) {
-                index = static_cast<int>(i);
-                break;
-            }
-        }
-    }
-    // A custom --download-dir can live outside the scanned library, so add
-    // the finished file directly when the rescan did not pick it up.
-    if (index < 0 && pathExists(file)) {
-        Track t;
-        if (loadTrack(file, &t)) {
-            tracks.push_back(t);
-            index = static_cast<int>(tracks.size()) - 1;
-            rebuildView(index);
-        }
-    }
-    if (index < 0) {
-        setStatus(L"Downloaded, but the file could not be added to the playlist", 8.0);
+    if (files.empty()) {
+        setStatus(L"Download finished but no audio files were reported", 8.0);
         return;
     }
 
-    playIndex(index);
-    if (current == index)
-        setStatus(L"Playing " + tracks[static_cast<size_t>(index)].displayTitle() +
+    // All files from one playlist should share a folder. If they do, mark it
+    // and remember it for the playlist section.
+    std::wstring playlistDir;
+    if (playlistDownload) {
+        playlistDir = directoryOf(files[0]);
+        for (size_t i = 1; i < files.size() && !playlistDir.empty(); ++i) {
+            if (!pathEquals(directoryOf(files[i]), playlistDir)) playlistDir.clear();
+        }
+        // Never mark the library root itself as a playlist.
+        if (pathEquals(playlistDir, folder)) playlistDir.clear();
+        if (!playlistDir.empty()) writePlaylistMarker(playlistDir);
+    }
+
+    rescan();
+
+    std::vector<int> found;
+    bool added = false;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const std::wstring& file = files[i];
+        int index = -1;
+        for (size_t j = 0; j < tracks.size(); ++j) {
+            if (pathEquals(tracks[j].path, file)) {
+                index = static_cast<int>(j);
+                break;
+            }
+        }
+        if (index < 0) {
+            std::wstring name = fileNameOf(file);
+            for (size_t j = 0; j < tracks.size(); ++j) {
+                if (pathEquals(fileNameOf(tracks[j].path), name)) {
+                    index = static_cast<int>(j);
+                    break;
+                }
+            }
+        }
+        // A custom --download-dir can live outside the scanned library, so add
+        // the finished files directly when the rescan did not pick them up.
+        if (index < 0 && pathExists(file)) {
+            Track t;
+            if (loadTrack(file, &t)) {
+                std::map<std::wstring, ListenStat>::const_iterator it =
+                    stats_.find(pathKey(t.path));
+                if (it != stats_.end()) {
+                    t.listened = it->second.seconds;
+                    t.playCount = it->second.plays;
+                    t.lastPlayed = it->second.lastPlayed;
+                }
+                tracks.push_back(t);
+                index = static_cast<int>(tracks.size()) - 1;
+                added = true;
+            }
+        }
+        if (index < 0) continue;
+
+        bool duplicate = false;
+        for (size_t j = 0; j < found.size(); ++j)
+            if (found[j] == index) duplicate = true;
+        if (!duplicate) found.push_back(index);
+    }
+
+    if (playlistDownload) {
+        activePlaylist = -1;
+        if (!playlistDir.empty()) {
+            for (size_t i = 0; i < playlists.size(); ++i) {
+                if (pathEquals(playlists[i].path, playlistDir)) {
+                    activePlaylist = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+    }
+    if (added || playlistDownload) rebuildView();
+
+    if (found.empty()) {
+        setStatus(playlistDownload
+                      ? L"Playlist downloaded, but the files could not be added"
+                      : L"Downloaded, but the file could not be added to the playlist",
+                  8.0);
+        return;
+    }
+
+    int first = found[0];
+    playIndex(first);
+    if (current != first) return;
+    if (playlistDownload) {
+        std::wstring name = activePlaylist >= 0
+                                ? playlists[static_cast<size_t>(activePlaylist)].name
+                                : fileNameOf(playlistDir);
+        if (name.empty()) name = L"playlist";
+        setStatus(L"Imported playlist " + name + L" \u2014 " +
+                      intToW(static_cast<long long>(found.size())) + L" tracks",
+                  6.0);
+    } else {
+        setStatus(L"Playing " + tracks[static_cast<size_t>(first)].displayTitle() +
                       L" (downloaded)",
                   5.0);
+    }
 }
 
 bool App::statusVisible() const {
@@ -484,6 +842,12 @@ double App::totalDuration() const {
     double total = 0.0;
     for (size_t i = 0; i < tracks.size(); ++i) total += tracks[i].duration;
     return total;
+}
+
+double App::limitRemaining() const {
+    if (timerSeconds_ <= 0) return -1.0;
+    double left = static_cast<double>(timerSeconds_) - secondsSince(sessionStart_);
+    return left > 0.0 ? left : 0.0;
 }
 
 // ------------------------------------------------------------------ input ---
@@ -672,6 +1036,14 @@ void App::handleKey(const InputEvent& ev) {
         cycleRepeat();
         return;
     }
+    if (lower == L't') {
+        cycleSort(ev.shift || ch == L'T');
+        return;
+    }
+    if (lower == L'b') {
+        cyclePlaylist(ev.shift || ch == L'B');
+        return;
+    }
     if (lower == L'm') {
         toggleMute();
         return;
@@ -724,6 +1096,7 @@ void App::handleMouse(const InputEvent& ev) {
         double frac = static_cast<double>(ev.mx - layout.progress.x) /
                       (layout.progress.w > 1 ? layout.progress.w - 1 : 1);
         audio.seek(frac * audio.duration());
+        listenPos_ = audio.position();
         endHandled_ = false;
         return;
     }
@@ -740,7 +1113,7 @@ void App::handleMouse(const InputEvent& ev) {
 
 // ----------------------------------------------------------------- config ---
 
-std::wstring App::configPath() const {
+std::wstring App::dataDirectory() const {
 #ifdef _WIN32
     std::wstring base = environmentVariable(L"APPDATA");
     if (base.empty()) base = currentDirectory();
@@ -755,7 +1128,46 @@ std::wstring App::configPath() const {
     std::wstring dir = joinPath(base, L"MiniTune");
 #endif
     makeDirectories(dir);
-    return joinPath(dir, L"config.ini");
+    return dir;
+}
+
+std::wstring App::configPath() const { return joinPath(dataDirectory(), L"config.ini"); }
+
+std::wstring App::statsPath() const { return joinPath(dataDirectory(), L"listening.dat"); }
+
+std::wstring App::cooldownPath() const { return joinPath(dataDirectory(), L"cooldown.dat"); }
+
+bool App::checkCooldown() {
+    double deadline = 0.0;
+    if (!readEpochFile(cooldownPath(), &deadline)) {
+        if (pathExists(cooldownPath())) removeFile(cooldownPath());
+        return false;
+    }
+
+    double now = nowEpoch();
+    if (deadline > now + 0.5) {
+        cooldownBlocked = true;
+        exitMessage = L"MiniTune is cooling down. Try again in " +
+                      formatCountdown(deadline - now) + L".";
+        return true;
+    }
+
+    removeFile(cooldownPath());
+    return false;
+}
+
+void App::beginCooldown() {
+    timeLimitHit = true;
+    if (cooldownSeconds_ > 0) {
+        writeEpochFile(cooldownPath(),
+                       nowEpoch() + static_cast<double>(cooldownSeconds_));
+        exitMessage = L"Time limit reached. Cooling down for " +
+                      formatCountdown(cooldownSeconds_) + L".";
+    } else {
+        removeFile(cooldownPath());
+        exitMessage = L"Time limit reached.";
+    }
+    quit_ = true;
 }
 
 void App::loadConfig() {
@@ -775,6 +1187,14 @@ void App::loadConfig() {
             repeat = static_cast<RepeatMode>(clampi(static_cast<int>(v), 0, 2));
         else if (key == L"shuffle")
             shuffle = (v != 0);
+        else if (key == L"sort")
+            sortMode = static_cast<SortMode>(clampi(static_cast<int>(v), 0, kSortCount - 1));
+        else if (key == L"sortasc")
+            sortAscending = (v != 0);
+        else if (key == L"timer_seconds")
+            timerSeconds_ = clampi(static_cast<int>(v), 0, 7 * 24 * 3600);
+        else if (key == L"cooldown_seconds")
+            cooldownSeconds_ = clampi(static_cast<int>(v), 0, 7 * 24 * 3600);
     }
     std::fclose(f);
 }
@@ -783,8 +1203,12 @@ void App::saveConfig() {
     FILE* f = wfopenW(configPath().c_str(), L"w");
     if (!f) return;
     int pct = static_cast<int>(volume * 100.0f + 0.5f);
-    fwprintf(f, L"volume=%d\nrepeat=%d\nshuffle=%d\n", pct, static_cast<int>(repeat),
-             shuffle ? 1 : 0);
+    fwprintf(f,
+             L"volume=%d\nrepeat=%d\nshuffle=%d\nsort=%d\nsortasc=%d\n"
+             L"timer_seconds=%d\ncooldown_seconds=%d\n",
+             pct, static_cast<int>(repeat), shuffle ? 1 : 0,
+             static_cast<int>(sortMode), sortAscending ? 1 : 0, timerSeconds_,
+             cooldownSeconds_);
     std::fclose(f);
 }
 

@@ -21,9 +21,9 @@ struct Hint {
 
 const Hint kHints[] = {
     {L"SPACE", L"play/pause"},   {L"\u2190\u2192", L"seek"},   {L"\u2191\u2193", L"select"},
-    {L"ENTER", L"play"},         {L"N/P", L"track"},            {L"+/-", L"volume"},
-    {L"/", L"filter"},           {L"U", L"YouTube"},            {L"?", L"help"},
-    {L"Q", L"quit"},
+    {L"ENTER", L"play"},         {L"T", L"sort"},               {L"B", L"playlists"},
+    {L"N/P", L"track"},          {L"+/-", L"volume"},           {L"/", L"filter"},
+    {L"U", L"YouTube"},          {L"?", L"help"},               {L"Q", L"quit"},
 };
 
 const Hint kSearchHints[] = {
@@ -302,12 +302,14 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
     if (app.download.busy()) {
         static const wchar_t kSpin[4] = {L'|', L'/', L'-', L'\\'};
         int frame = static_cast<int>(app.download.elapsed() * 8.0) & 3;
-        std::wstring label = std::wstring(1, kSpin[frame]) + L" DOWNLOADING";
+        std::wstring what = app.download.isPlaylist() ? L" DOWNLOADING PLAYLIST" : L" DOWNLOADING";
+        std::wstring label = std::wstring(1, kSpin[frame]) + what;
         c.text(b.x + 2, y, label, Style(theme::accent2, theme::panelAlt, true));
         int x = b.x + 3 + static_cast<int>(label.size());
         int avail = b.x + b.w - 3 - x;
         if (avail > 8) {
-            std::wstring detail = L"fetching audio";
+            std::wstring detail =
+                app.download.isPlaylist() ? L"fetching every track" : L"fetching audio";
             c.text(x, y, elide(detail, avail), Style(theme::textDim, theme::panelAlt));
         }
         std::wstring secs = intToW(static_cast<long long>(app.download.elapsed())) + L"s";
@@ -323,7 +325,8 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
     if (queryMax < 4) queryMax = 4;
 
     if (app.urlInput.empty()) {
-        c.text(qx, y, L"paste a YouTube link", Style(theme::textFaint, theme::panelAlt));
+        c.text(qx, y, elide(L"paste a YouTube link or playlist", queryMax),
+               Style(theme::textFaint, theme::panelAlt));
     } else {
         c.text(qx, y, elide(app.urlInput, queryMax), Style(theme::text, theme::panelAlt, true));
     }
@@ -344,13 +347,23 @@ void drawPlaylist(Canvas& c, const App& app) {
 
     c.fill(b.x + 1, b.y + 1, b.w - 2, b.h - 2, L' ', Style(theme::text, theme::panel));
 
+    bool inPlaylist = app.activePlaylist >= 0 &&
+                      app.activePlaylist < static_cast<int>(app.playlists.size());
+    std::wstring title = L"PLAYLIST";
+    if (inPlaylist) {
+        title += L" " + std::wstring(1, glyph::DOT) + L" " +
+                 app.playlists[static_cast<size_t>(app.activePlaylist)].name;
+    }
+
     std::wstring rightLabel;
     if (!app.query.empty())
         rightLabel = intToW(static_cast<long long>(app.view.size())) + L" MATCHES";
     else
-        rightLabel = intToW(static_cast<long long>(app.tracks.size())) + L" TRACKS";
+        rightLabel = intToW(static_cast<long long>(app.view.size())) + L" TRACKS";
+    rightLabel += L" " + std::wstring(1, glyph::DOT) + L" " +
+                  sortModeLabel(app.sortMode, app.sortAscending);
 
-    c.box(b.x, b.y, b.w, b.h, Style(theme::border, theme::bg), L"PLAYLIST",
+    c.box(b.x, b.y, b.w, b.h, Style(theme::border, theme::bg), title,
           Style(theme::textDim, theme::bg, true), rightLabel, Style(theme::textFaint, theme::bg));
 
     if (L.searchRow >= 0) {
@@ -392,7 +405,13 @@ void drawPlaylist(Canvas& c, const App& app) {
         return;
     }
     if (app.view.empty()) {
-        std::wstring msg = L"No matches for \"" + app.query + L"\"";
+        std::wstring msg;
+        if (!app.query.empty())
+            msg = L"No matches for \"" + app.query + L"\"";
+        else if (inPlaylist)
+            msg = L"This playlist has no tracks";
+        else
+            msg = L"No tracks";
         int y = L.list.y + L.list.h / 2;
         c.text(L.list.x + (L.list.w - static_cast<int>(msg.size())) / 2, y,
                elide(msg, L.list.w - 2), Style(theme::textDim, theme::panel));
@@ -406,16 +425,25 @@ void drawPlaylist(Canvas& c, const App& app) {
     int numW = app.tracks.size() > 99 ? 3 : 2;
     int numX = markerX + 2;
     int titleX = numX + numW + 1;
-    int durX = innerX + innerW - 6;
 
-    int artistW = 0;
-    if (innerW >= 60) artistW = 14;
-    int artistX = durX - 2 - artistW;
-    int titleW = (artistW > 0 ? artistX - 1 : durX - 1) - titleX;
+    int durX = innerX + innerW - 6;
+    int listenW = 0;
+    int listenX = -1;
+    if (innerW >= 64) {
+        listenW = 6;
+        listenX = durX - 2 - listenW;
+    }
+
+    int contentRight = listenX >= 0 ? listenX - 2 : durX - 2;
+    int artistW = innerW >= 60 ? 14 : 0;
+    int artistX = contentRight - artistW + 1;
+    int titleEnd = artistW > 0 ? artistX - 2 : contentRight;
+    int titleW = titleEnd - titleX + 1;
     if (titleW < 12) {
         artistW = 0;
-        artistX = durX;
-        titleW = durX - 1 - titleX;
+        artistX = 0;
+        titleEnd = contentRight;
+        titleW = titleEnd - titleX + 1;
     }
     if (titleW < 4) return;
 
@@ -458,6 +486,12 @@ void drawPlaylist(Canvas& c, const App& app) {
         c.text(titleX, y, elide(t.displayTitle(), titleW), titleSt);
         if (artistW > 0)
             c.text(artistX, y, elide(t.displayArtist(), artistW), artistSt);
+        if (listenX >= 0) {
+            std::wstring listened = formatListened(t.listened);
+            Style listenSt(isCur ? theme::accent2 : theme::textFaint, rowBgColor);
+            c.text(listenX + listenW - static_cast<int>(listened.size()), y, listened,
+                   listenSt);
+        }
         c.text(durX, y, formatTimeList(t.duration), durSt);
     }
 
@@ -747,13 +781,29 @@ void drawNowPlaying(Canvas& c, const App& app) {
         c.text(g.ix + 1, artistY, elide(subtitle, g.iw - 2),
                Style(theme::textDim, theme::panel));
     }
-    bool yearShown = !g.compact && !t->year.empty() && artistY >= 0 && artistY + 1 < g.visTop;
-    if (yearShown) c.text(g.ix + 1, artistY + 1, t->year, Style(theme::textFaint, theme::panel));
+    // Year and listening history share the line under artist/album.
+    std::wstring extra = t->year;
+    std::wstring listening;
+    if (t->listened >= 1.0) {
+        listening = L"LISTENED " + formatTime(t->listened);
+        if (t->playCount > 0)
+            listening += L" " + std::wstring(1, glyph::DOT) + L" " + intToW(t->playCount) +
+                         (t->playCount == 1 ? L" PLAY" : L" PLAYS");
+    } else if (t->playCount > 0) {
+        listening = intToW(t->playCount) + (t->playCount == 1 ? L" PLAY" : L" PLAYS");
+    } else {
+        listening = L"NOT PLAYED YET";
+    }
+    extra = joinNonEmpty(extra, listening);
+    bool extraShown = !g.compact && !extra.empty() && artistY >= 0 && artistY + 1 < g.visTop;
+    if (extraShown)
+        c.text(g.ix + 1, artistY + 1, elide(extra, g.iw - 2),
+               Style(theme::textFaint, theme::panel));
 
     int upNextY = -1;
     if (g.upNextRow >= 0) {
         int metaEnd = artistY >= 0 ? artistY : g.titleRow;
-        if (yearShown) metaEnd = artistY + 1;
+        if (extraShown) metaEnd = artistY + 1;
         upNextY = metaEnd + 2;
         if (upNextY > g.upNextRow) upNextY = g.upNextRow;
     }
@@ -819,6 +869,19 @@ void drawStatusBar(Canvas& c, const App& app) {
         std::wstring clock = app.clockText();
         c.textRight(rightEdge, y, clock, Style(theme::text, theme::panelAlt, true));
         rightEdge -= static_cast<int>(clock.size()) + 2;
+    }
+
+    if (app.timerActive()) {
+        double left = app.limitRemaining();
+        std::wstring label = L"LIMIT " + formatCountdown(left);
+        int need = static_cast<int>(label.size());
+        if (x + need + 2 < rightEdge) {
+            uint32_t timerCol = left <= 60.0
+                                    ? theme::danger
+                                    : (left <= 300.0 ? theme::accent2 : theme::textDim);
+            c.text(x, y, label, Style(timerCol, theme::panelAlt, true));
+            x += need + 2;
+        }
     }
 
     if (app.download.busy()) {
@@ -906,7 +969,7 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, rx, y, L"R", L"repeat off/all/one", 9);
         ++y;
         drawKeyLine(c, lx, y, L"N / P", L"next / previous", 9);
-        drawKeyLine(c, rx, y, L"M", L"mute", 9);
+        drawKeyLine(c, rx, y, L"T", L"sort (shift reverse)", 9);
         ++y;
         drawKeyLine(c, lx, y, L"\u2190 / \u2192", L"seek 5s (shift 30s)", 9);
         drawKeyLine(c, rx, y, L"+ / -", L"volume", 9);
@@ -920,14 +983,14 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, lx, y, L"/", L"filter library", 9);
         drawKeyLine(c, rx, y, L"2X", L"play track", 9);
         ++y;
-        drawKeyLine(c, lx, y, L"F5", L"rescan folder", 9);
+        drawKeyLine(c, lx, y, L"B / F5", L"playlists / rescan", 9);
         drawKeyLine(c, rx, y, L"BAR", L"seek", 9);
         ++y;
         drawKeyLine(c, lx, y, L"ESC", L"clear filter", 9);
         drawKeyLine(c, rx, y, L"WHEEL", L"scroll list", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
-        drawKeyLine(c, rx, y, L"U", L"YouTube URL", 9);
+        drawKeyLine(c, rx, y, L"U", L"YouTube / playlist", 9);
     } else {
         drawKeyLine(c, lx, y, L"SPACE", L"play / pause", 9);
         ++y;

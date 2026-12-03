@@ -152,6 +152,30 @@ std::wstring lastLine(const std::wstring& path) {
     return trimW(text);
 }
 
+void readFileLines(const std::wstring& path, std::vector<std::wstring>& out) {
+    out.clear();
+    FILE* f = wfopenW(path, L"rb");
+    if (!f) return;
+
+    std::string data;
+    char chunk[4096];
+    size_t n = 0;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) data.append(chunk, n);
+    std::fclose(f);
+
+    std::wstring text = utf8ToWide(data);
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t nl = text.find(L'\n', start);
+        std::wstring line =
+            text.substr(start, nl == std::wstring::npos ? std::wstring::npos : nl - start);
+        line = trimW(line);
+        if (!line.empty()) out.push_back(line);
+        if (nl == std::wstring::npos) break;
+        start = nl + 1;
+    }
+}
+
 std::wstring friendlyError(const std::wstring& raw) {
     if (raw.empty()) return L"yt-dlp failed";
     if (containsNoCase(raw, L"ffmpeg"))
@@ -198,7 +222,11 @@ int spawnLogged(const std::vector<std::string>& args, const std::wstring& outLog
 }  // namespace
 
 YouTubeDownload::YouTubeDownload()
-    : phase_(kDownloadIdle), aux_(kAuxNone), retried_(false), process_(0) {}
+    : phase_(kDownloadIdle),
+      playlist_(false),
+      aux_(kAuxNone),
+      retried_(false),
+      process_(0) {}
 
 YouTubeDownload::~YouTubeDownload() { stop(); }
 
@@ -228,11 +256,13 @@ std::wstring YouTubeDownload::findTool() {
     return std::wstring();
 }
 
-bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputDir) {
+bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputDir,
+                            bool playlist) {
     reset();
 
     url_ = url;
     outputDir_ = outputDir;
+    playlist_ = playlist;
     retried_ = false;
 
     if (tool_.empty()) tool_ = findTool();
@@ -276,12 +306,24 @@ bool YouTubeDownload::launchDownload() {
     removeFile(outLog_);
     removeFile(errLog_);
 
-    std::wstring outputTemplate = joinPath(outputDir_, L"%(title)s [%(id)s].%(ext)s");
+    std::wstring outputTemplate;
+    if (playlist_) {
+        outputTemplate = joinPath(outputDir_, L"%(playlist_title)s");
+        outputTemplate += pathSeparator();
+        outputTemplate += L"%(playlist_index)02d - %(title)s [%(id)s].%(ext)s";
+    } else {
+        outputTemplate = joinPath(outputDir_, L"%(title)s [%(id)s].%(ext)s");
+    }
     std::wstring ffmpeg = findFfmpeg();
 
     std::vector<std::string> args;
     args.push_back(wideToUtf8(tool_));
-    args.push_back("--no-playlist");
+    if (playlist_) {
+        args.push_back("--yes-playlist");
+        args.push_back("--ignore-errors");
+    } else {
+        args.push_back("--no-playlist");
+    }
     args.push_back("--no-warnings");
     args.push_back("--newline");
     args.push_back("--extract-audio");
@@ -440,11 +482,17 @@ void YouTubeDownload::poll() {
         return;
     }
 
-    std::wstring path = lastLine(resultFile_);
+    std::vector<std::wstring> paths;
+    readFileLines(resultFile_, paths);
     removeFile(resultFile_);
 
-    if (exitedOk && !path.empty() && pathExists(path)) {
-        result_ = path;
+    std::vector<std::wstring> good;
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (pathExists(paths[i])) good.push_back(paths[i]);
+
+    if (!good.empty() && (exitedOk || playlist_)) {
+        results_ = good;
+        result_ = good.back();
         error_.clear();
         phase_ = kDownloadDone;
         return;
@@ -452,8 +500,8 @@ void YouTubeDownload::poll() {
 
     if (exitedOk) {
         phase_ = kDownloadFailed;
-        error_ = path.empty() ? L"yt-dlp did not report an output file"
-                              : L"downloaded file is missing: " + path;
+        error_ = paths.empty() ? L"yt-dlp did not report an output file"
+                               : L"downloaded file is missing: " + paths.back();
         return;
     }
 
@@ -483,7 +531,9 @@ void YouTubeDownload::reset() {
     aux_ = kAuxNone;
     retried_ = false;
     result_.clear();
+    results_.clear();
     error_.clear();
+    playlist_ = false;
 }
 
 double YouTubeDownload::elapsed() const {

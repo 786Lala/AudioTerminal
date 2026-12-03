@@ -1,6 +1,7 @@
 #include "track.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <string>
@@ -215,8 +216,20 @@ void titleFromFileName(const std::wstring& path, Track* t) {
     if (t->title.empty()) t->title = fileNameOf(path);
 }
 
-void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out) {
+void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out,
+             std::vector<Playlist>* playlists) {
     if (depth > 7) return;
+
+    if (playlists) {
+        std::wstring marker = joinPath(dir, L".minitune-playlist");
+        if (pathExists(marker)) {
+            Playlist playlist;
+            playlist.path = dir;
+            playlist.name = fileNameOf(dir);
+            playlists->push_back(playlist);
+        }
+    }
+
 #ifdef _WIN32
     WIN32_FIND_DATAW fd;
     std::wstring pattern = dir + L"\\*";
@@ -231,7 +244,7 @@ void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out) {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (name[0] == L'.') continue;
             if (name == L"$RECYCLE.BIN" || name == L"System Volume Information") continue;
-            scanDir(dir + L"\\" + name, depth + 1, out);
+            scanDir(dir + L"\\" + name, depth + 1, out, playlists);
         } else {
             std::wstring path = dir + L"\\" + name;
             std::wstring ext = extensionOf(name);
@@ -265,7 +278,7 @@ void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out) {
         if (S_ISDIR(st.st_mode)) {
             if (name[0] == L'.') continue;
             if (name == L"$RECYCLE.BIN" || name == L"System Volume Information") continue;
-            scanDir(dir + L"/" + name, depth + 1, out);
+            scanDir(dir + L"/" + name, depth + 1, out, playlists);
         } else if (S_ISREG(st.st_mode)) {
             std::wstring ext = extensionOf(name);
             if (!isSupportedAudio(ext)) continue;
@@ -275,6 +288,103 @@ void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out) {
     }
     ::closedir(d);
 #endif
+}
+
+// Listens store: one record per line, tab separated:
+//   seconds <TAB> plays <TAB> last-played <TAB> escaped UTF-8 path
+// Backslash, tab and newline are escaped so any file name round-trips.
+std::string escapeStatField(const std::wstring& value) {
+    std::string in = wideToUtf8(value);
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        switch (c) {
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            default:
+                out += c;
+                break;
+        }
+    }
+    return out;
+}
+
+std::wstring unescapeStatField(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            char n = in[++i];
+            switch (n) {
+                case '\\':
+                    out += '\\';
+                    break;
+                case 't':
+                    out += '\t';
+                    break;
+                case 'n':
+                    out += '\n';
+                    break;
+                case 'r':
+                    out += '\r';
+                    break;
+                default:
+                    out += '\\';
+                    out += n;
+                    break;
+            }
+        } else {
+            out += in[i];
+        }
+    }
+    return utf8ToWide(out);
+}
+
+// Reads one physical line without relying on a fixed buffer. CR is dropped so
+// files written on Windows and Linux are interchangeable.
+bool readStatLine(FILE* f, std::string* line) {
+    line->clear();
+    bool any = false;
+    for (;;) {
+        int c = std::fgetc(f);
+        if (c == EOF) return any;
+        any = true;
+        if (c == '\n') return true;
+        if (c != '\r') line->push_back(static_cast<char>(c));
+    }
+}
+
+bool parseStatLine(const std::string& line, ListenStat* stat) {
+    if (line.empty()) return false;
+    size_t t1 = line.find('\t');
+    if (t1 == std::string::npos) return false;
+    size_t t2 = line.find('\t', t1 + 1);
+    if (t2 == std::string::npos) return false;
+    size_t t3 = line.find('\t', t2 + 1);
+    if (t3 == std::string::npos) return false;
+
+    std::string secS = line.substr(0, t1);
+    std::string playsS = line.substr(t1 + 1, t2 - t1 - 1);
+    std::string lastS = line.substr(t2 + 1, t3 - t2 - 1);
+    if (secS.empty() || playsS.empty() || lastS.empty()) return false;
+
+    stat->seconds = std::strtod(secS.c_str(), NULL);
+    stat->plays = static_cast<int>(std::strtol(playsS.c_str(), NULL, 10));
+    stat->lastPlayed = std::strtod(lastS.c_str(), NULL);
+    stat->path = unescapeStatField(line.substr(t3 + 1));
+    if (stat->path.empty() || stat->seconds < 0.0 || stat->plays < 0) return false;
+    return true;
 }
 
 }  // namespace
@@ -333,6 +443,51 @@ bool isDirectory(const std::wstring& path) {
 #endif
 }
 
+bool loadListenStats(const std::wstring& file, std::vector<ListenStat>& out) {
+    out.clear();
+    FILE* f = wfopenW(file, L"rb");
+    if (!f) return false;
+
+    std::string line;
+    bool first = true;
+    while (readStatLine(f, &line)) {
+        if (first) {
+            first = false;
+            // Header makes the file self-describing and easy to version later.
+            if (line.compare(0, 18, "MiniTune listening") == 0) continue;
+        }
+        ListenStat stat;
+        if (parseStatLine(line, &stat)) out.push_back(stat);
+    }
+    std::fclose(f);
+    return true;
+}
+
+bool saveListenStats(const std::wstring& file, const std::vector<ListenStat>& stats) {
+    FILE* f = wfopenW(file, L"wb");
+    if (!f) return false;
+
+    std::string out = "MiniTune listening v1\n";
+    for (size_t i = 0; i < stats.size(); ++i) {
+        const ListenStat& s = stats[i];
+        if (s.path.empty()) continue;
+        long long seconds = static_cast<long long>(s.seconds + 0.5);
+        if (seconds < 0) seconds = 0;
+        out += wideToUtf8(intToW(seconds));
+        out += '\t';
+        out += wideToUtf8(intToW(s.plays));
+        out += '\t';
+        out += wideToUtf8(intToW(static_cast<long long>(s.lastPlayed)));
+        out += '\t';
+        out += escapeStatField(s.path);
+        out += '\n';
+    }
+
+    bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
+    std::fclose(f);
+    return ok;
+}
+
 static void sanitizeFields(Track* t) {
     std::wstring* fields[4] = {&t->title, &t->artist, &t->album, &t->year};
     for (int f = 0; f < 4; ++f) {
@@ -363,17 +518,27 @@ bool loadTrack(const std::wstring& path, Track* out) {
     return true;
 }
 
-size_t scanMusic(const std::wstring& root, std::vector<Track>& out, std::wstring* error) {
+size_t scanMusic(const std::wstring& root, std::vector<Track>& out, std::wstring* error,
+                 std::vector<Playlist>* playlists) {
     out.clear();
     if (error) error->clear();
+    if (playlists) playlists->clear();
     if (!isDirectory(root)) {
         if (error) *error = L"Folder not found: " + root;
         return 0;
     }
-    scanDir(root, 0, out);
+    scanDir(root, 0, out, playlists);
     std::stable_sort(out.begin(), out.end(), [](const Track& a, const Track& b) {
         return naturalLess(a.path, b.path);
     });
+    if (playlists) {
+        std::stable_sort(playlists->begin(), playlists->end(),
+                         [](const Playlist& a, const Playlist& b) {
+                             if (naturalLess(a.name, b.name)) return true;
+                             if (naturalLess(b.name, a.name)) return false;
+                             return naturalLess(a.path, b.path);
+                         });
+    }
     return out.size();
 }
 
