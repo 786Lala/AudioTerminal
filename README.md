@@ -3,8 +3,9 @@
 A music player for the terminal on Windows and Linux: a full-screen playlist, a
 live spectrum visualizer, mouse support and real audio playback, all in one
 small C++ executable. Paste a YouTube link and MiniTune fetches the audio, adds
-it to the playlist and starts playing it. Paste a playlist link instead and it
-downloads every track into its own playlist section. MiniTune also remembers
+it to the playlist and starts playing it. Paste a YouTube or Spotify playlist
+link instead and it downloads every track into its own playlist section.
+MiniTune also remembers
 how long you have listened to each track and how many times it was played, and
 can sort the playlist by listening time, play count, title, artist, duration
 or recency.
@@ -88,6 +89,14 @@ rejects an outdated downloader (HTTP 403), MiniTune asks yt-dlp to update itself
 and, when that is not possible (for example a package-manager install), fetches
 a current standalone build into its cache folder and retries once.
 
+Spotify playlist and album links use
+[`spotdl`](https://github.com/spotDL/spotify-downloader) (`spotdl` /
+`spotdl.exe`). `spotdl` still uses yt-dlp and ffmpeg underneath to fetch the
+matching audio from YouTube. Put it on `PATH`, next to the player, in a
+`tools/` folder, or in `~/.local/bin`; `--spotdl PATH` and
+`MINITUNE_SPOTDL` override the location. Install it with
+`pipx install spotdl` (or `pip install spotdl`), or use a standalone release.
+
 ## Build
 
 On Windows:
@@ -150,8 +159,9 @@ or on Linux:
 | --- | --- |
 | `folder` | Music folder to scan |
 | `--volume N` | Start volume: `0`-`100` percent or `0.0`-`1.0` |
-| `--download-dir DIR` | Folder for YouTube downloads (default: music folder) |
+| `--download-dir DIR` | Folder for YouTube/Spotify downloads (default: music folder) |
 | `--yt-dlp PATH` | Use a specific `yt-dlp` executable |
+| `--spotdl PATH` | Use a specific `spotdl` executable for Spotify playlists/albums |
 | `--no-color` | Monochrome rendering |
 | `--no-audio` | Silent mode: the player runs on a clock without a device |
 | `--no-config` | Do not read or write saved settings or listening history |
@@ -183,7 +193,7 @@ or on Linux:
 | `B` | Cycle the library and downloaded playlist sections |
 | `Shift+B` | Cycle playlist sections backwards |
 | `/` | Filter by title, artist or album |
-| `U` | Download a YouTube link or playlist |
+| `U` | Download a YouTube link/playlist or Spotify playlist/album |
 | `ESC` | Clear the filter |
 | `F5` | Rescan the music folder |
 | `?` or `F1` | Help overlay |
@@ -199,29 +209,36 @@ deletes, and `↑` `↓` still browse the results.
 - Click the progress bar to seek.
 - Click the volume gauge in the status bar to set the level.
 
-## YouTube downloads
+## YouTube and Spotify downloads
 
 Press `U`, paste a link, and press `ENTER`:
 
-1. MiniTune runs `yt-dlp` in the background, so the player stays responsive.
-2. A single video is converted to MP3 with `ffmpeg` and written to the music
-   folder as `<title> [<video id>].mp3`.
-3. A playlist link (`.../playlist?list=...`, or any URL containing `list=`) is
-   downloaded in full. Each item is written under a folder named after the
-   playlist: `<playlist title>/<index> - <title> [<video id>].mp3`.
-4. The library is rescanned, the new tracks are selected, and playback starts.
+1. MiniTune runs the downloader in the background, so the player stays
+   responsive.
+2. A single YouTube video is converted to MP3 with `ffmpeg` and written to the
+   music folder as `<title> [<video id>].mp3`.
+3. A YouTube playlist link (`.../playlist?list=...`, or any URL containing
+   `list=`) is downloaded in full. Each item is written under a folder named
+   after the playlist: `<playlist title>/<index> - <title> [<video id>].mp3`.
+4. A Spotify playlist or album link (`open.spotify.com/playlist/...`,
+   `open.spotify.com/album/...`, or `spotify:playlist:...`) is handed to
+   `spotdl`, which matches each track on YouTube. The audio is written under
+   `Spotify - <playlist name>/` and MiniTune reads spotdl's M3U result to import
+   exactly the downloaded tracks. Individual Spotify *track* links are not
+   accepted; paste a playlist or album instead.
+5. The library is rescanned, the new tracks are selected, and playback starts.
 
-Playlist downloads use `--ignore-errors`, so one private or deleted item does
-not stop the rest. The completed tracks are still imported.
+YouTube playlist downloads use `--ignore-errors`, so one private or deleted
+item does not stop the rest. The completed tracks are still imported.
 
 `Ctrl+V` pastes the clipboard into the URL bar on Windows. On Linux use your
 terminal's paste shortcut (usually `Ctrl+Shift+V` or right-click) after pressing
 `U`. Use `--download-dir` to send downloads somewhere other than the scanned
-music folder, and `--yt-dlp` if the tool is not on `PATH`. A download outside
-the music folder is still added to the current playlist, but later rescans will
-not find it. Download failures are reported in the status bar; the full output
-is kept in `%LOCALAPPDATA%\MiniTune\cache\` on Windows and in
-`$XDG_CACHE_HOME/MiniTune` (or `~/.cache/MiniTune`) on Linux.
+music folder, `--yt-dlp` if yt-dlp is not on `PATH`, and `--spotdl` for spotdl.
+A download outside the music folder is still added to the current playlist, but
+later rescans will not find it. Download failures are reported in the status
+bar; the full output is kept in `%LOCALAPPDATA%\MiniTune\cache\` on Windows and
+in `$XDG_CACHE_HOME/MiniTune` (or `~/.cache/MiniTune`) on Linux.
 
 YouTube regularly changes the player API, so old yt-dlp builds start returning
 HTTP 403 ("YouTube denied the request"). When that happens MiniTune updates
@@ -233,8 +250,8 @@ Downloading from third-party sites is subject to those sites' terms of service.
 
 ## Playlists
 
-A downloaded playlist becomes its own section. Press `B` to cycle through the
-library and the downloaded playlists:
+A downloaded YouTube or Spotify playlist becomes its own section. Press `B` to
+cycle through the library and the downloaded playlists:
 
 ```
 Library (all tracks) -> Playlist 1 -> Playlist 2 -> ... -> Library
@@ -343,8 +360,8 @@ src/track.cpp/.h    recursive scan, ID3 tags, filename parsing, listening store,
                     playlist discovery
 src/platform.cpp    cross-platform paths, UTF-8, files, clock, sleep
 src/download.h      shared YouTube downloader interface
-src/download.cpp    Windows downloader (yt-dlp child process)
-src/download_posix.cpp  Linux/Unix downloader (posix_spawn)
+src/download.cpp    Windows downloader (yt-dlp/spotdl child process)
+src/download_posix.cpp  Linux/Unix downloader (posix_spawn, yt-dlp/spotdl)
 src/term.cpp/.h     Windows console backend
 src/term_posix.cpp  Linux/Unix terminal backend (termios + SGR mouse)
 src/canvas.cpp/.h   cell grid, box drawing, true-color ANSI rows, diffing
@@ -392,7 +409,9 @@ taking over the console, which is handy for checking layout changes.
 - Dragging the volume or progress bar is not supported; click to set.
 - ID3 tags are read for MP3 only; FLAC/OGG metadata is ignored.
 - YouTube downloads need external `yt-dlp` and `ffmpeg`; if either is missing
-  the status bar explains what to install.
+  the status bar explains what to install. Spotify playlist/album downloads
+  additionally need `spotdl`, and the audio is still sourced from YouTube
+  matches, so tracks that cannot be matched are skipped.
 - A download runs in the background; quitting MiniTune terminates it. Large
   playlists can take a long time and are only reported by a spinner/elapsed
   timer, not per-item progress.

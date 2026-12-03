@@ -302,14 +302,19 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
     if (app.download.busy()) {
         static const wchar_t kSpin[4] = {L'|', L'/', L'-', L'\\'};
         int frame = static_cast<int>(app.download.elapsed() * 8.0) & 3;
-        std::wstring what = app.download.isPlaylist() ? L" DOWNLOADING PLAYLIST" : L" DOWNLOADING";
+        std::wstring what = app.download.isSpotify()
+                                ? L" DOWNLOADING SPOTIFY"
+                                : (app.download.isPlaylist() ? L" DOWNLOADING PLAYLIST"
+                                                             : L" DOWNLOADING");
         std::wstring label = std::wstring(1, kSpin[frame]) + what;
         c.text(b.x + 2, y, label, Style(theme::accent2, theme::panelAlt, true));
         int x = b.x + 3 + static_cast<int>(label.size());
         int avail = b.x + b.w - 3 - x;
         if (avail > 8) {
-            std::wstring detail =
-                app.download.isPlaylist() ? L"fetching every track" : L"fetching audio";
+            std::wstring detail = app.download.isSpotify()
+                                      ? L"matching tracks on YouTube"
+                                      : (app.download.isPlaylist() ? L"fetching every track"
+                                                                   : L"fetching audio");
             c.text(x, y, elide(detail, avail), Style(theme::textDim, theme::panelAlt));
         }
         std::wstring secs = intToW(static_cast<long long>(app.download.elapsed())) + L"s";
@@ -325,7 +330,7 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
     if (queryMax < 4) queryMax = 4;
 
     if (app.urlInput.empty()) {
-        c.text(qx, y, elide(L"paste a YouTube link or playlist", queryMax),
+        c.text(qx, y, elide(L"paste a YouTube or Spotify link", queryMax),
                Style(theme::textFaint, theme::panelAlt));
     } else {
         c.text(qx, y, elide(app.urlInput, queryMax), Style(theme::text, theme::panelAlt, true));
@@ -990,7 +995,7 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, rx, y, L"WHEEL", L"scroll list", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
-        drawKeyLine(c, rx, y, L"U", L"YouTube / playlist", 9);
+        drawKeyLine(c, rx, y, L"U", L"YouTube / Spotify", 9);
     } else {
         drawKeyLine(c, lx, y, L"SPACE", L"play / pause", 9);
         ++y;

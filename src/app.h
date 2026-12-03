@@ -34,6 +34,7 @@ struct Options {
     std::wstring folder;
     std::wstring downloadDir;
     std::wstring ytDlp;
+    std::wstring spotdl;
     bool color;
     bool audio;
     float volume;          // < 0 means "use saved setting"

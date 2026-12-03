@@ -216,6 +216,18 @@ void titleFromFileName(const std::wstring& path, Track* t) {
     if (t->title.empty()) t->title = fileNameOf(path);
 }
 
+std::wstring playlistNameFromMarker(const std::wstring& marker,
+                                    const std::wstring& fallback) {
+    FILE* f = wfopenW(marker, L"rb");
+    if (!f) return fallback;
+    char buf[1024];
+    std::string text;
+    if (std::fgets(buf, sizeof(buf), f)) text = buf;
+    std::fclose(f);
+    std::wstring name = trimW(utf8ToWide(text));
+    return name.empty() ? fallback : name;
+}
+
 void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out,
              std::vector<Playlist>* playlists) {
     if (depth > 7) return;
@@ -225,7 +237,7 @@ void scanDir(const std::wstring& dir, int depth, std::vector<Track>& out,
         if (pathExists(marker)) {
             Playlist playlist;
             playlist.path = dir;
-            playlist.name = fileNameOf(dir);
+            playlist.name = playlistNameFromMarker(marker, fileNameOf(dir));
             playlists->push_back(playlist);
         }
     }

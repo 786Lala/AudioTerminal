@@ -41,12 +41,13 @@ bool writeEpochFile(const std::wstring& path, double value) {
 // Marks a folder as a downloaded playlist so the scanner can expose it in the
 // playlist section. The folder name (the sanitised playlist title) is enough
 // for display, so the file content is only a hint.
-void writePlaylistMarker(const std::wstring& dir) {
+void writePlaylistMarker(const std::wstring& dir, const std::wstring& name) {
     if (dir.empty()) return;
     FILE* f = wfopenW(joinPath(dir, L".minitune-playlist"), L"wb");
     if (!f) return;
-    std::string name = wideToUtf8(fileNameOf(dir));
-    if (!name.empty()) std::fwrite(name.data(), 1, name.size(), f);
+    std::wstring display = name.empty() ? fileNameOf(dir) : name;
+    std::string text = wideToUtf8(display);
+    if (!text.empty()) std::fwrite(text.data(), 1, text.size(), f);
     std::fwrite("\n", 1, 1, f);
     std::fclose(f);
 }
@@ -159,6 +160,7 @@ bool App::init(const Options& options) {
     downloadDir_ = options.downloadDir.empty() ? folder : options.downloadDir;
     ytDlp_ = options.ytDlp;
     download.setTool(ytDlp_);
+    download.setSpotdl(options.spotdl);
     colorEnabled_ = options.color;
     persistConfig = options.saveConfig;
     rngState_ = (tickCount() * 2654435761u) | 1u;
@@ -680,9 +682,10 @@ void App::submitUrl() {
     }
     bool looksLikeLink = url.find(L"://") != std::wstring::npos ||
                          containsNoCase(url, L"youtu.be/") ||
-                         containsNoCase(url, L"youtube.com/");
+                         containsNoCase(url, L"youtube.com/") ||
+                         containsNoCase(url, L"spotify:");
     if (!looksLikeLink) {
-        setStatus(L"Paste a full YouTube link", 4.0);
+        setStatus(L"Paste a full YouTube or Spotify link", 4.0);
         return;
     }
     if (download.busy()) {
@@ -690,10 +693,22 @@ void App::submitUrl() {
         return;
     }
 
-    bool playlist = containsNoCase(url, L"list=") ||
+    bool spotifyLink = containsNoCase(url, L"open.spotify.com/") ||
+                       containsNoCase(url, L"spotify:");
+    bool spotifyPlaylist =
+        spotifyLink && (containsNoCase(url, L"/playlist") ||
+                        containsNoCase(url, L":playlist:") ||
+                        containsNoCase(url, L"/album") ||
+                        containsNoCase(url, L":album:"));
+    if (spotifyLink && !spotifyPlaylist) {
+        setStatus(L"Paste a Spotify playlist or album link", 5.0);
+        return;
+    }
+
+    bool playlist = spotifyPlaylist || containsNoCase(url, L"list=") ||
                     containsNoCase(url, L"/playlist") ||
                     containsNoCase(url, L"/sets/");
-    if (!download.start(url, downloadDir_, playlist)) {
+    if (!download.start(url, downloadDir_, playlist, spotifyPlaylist)) {
         std::wstring err = download.errorText();
         download.reset();
         setStatus(err.empty() ? L"Could not start the download" : err, 8.0);
@@ -701,14 +716,18 @@ void App::submitUrl() {
     }
     enteringUrl = false;
     urlInput.clear();
-    setStatus(playlist ? L"Downloading playlist from YouTube ..."
-                       : L"Downloading audio from YouTube ...",
-              2.5);
+    if (spotifyPlaylist)
+        setStatus(L"Downloading Spotify playlist ...", 2.5);
+    else if (playlist)
+        setStatus(L"Downloading playlist from YouTube ...", 2.5);
+    else
+        setStatus(L"Downloading audio from YouTube ...", 2.5);
 }
 
 void App::onDownloadFinished() {
     bool failed = download.phase() == kDownloadFailed;
     bool playlistDownload = download.isPlaylist();
+    bool spotifyDownload = download.isSpotify();
     std::vector<std::wstring> files = download.resultPaths();
     std::wstring err = download.errorText();
     download.reset();
@@ -725,6 +744,7 @@ void App::onDownloadFinished() {
     // All files from one playlist should share a folder. If they do, mark it
     // and remember it for the playlist section.
     std::wstring playlistDir;
+    std::wstring playlistName;
     if (playlistDownload) {
         playlistDir = directoryOf(files[0]);
         for (size_t i = 1; i < files.size() && !playlistDir.empty(); ++i) {
@@ -732,7 +752,16 @@ void App::onDownloadFinished() {
         }
         // Never mark the library root itself as a playlist.
         if (pathEquals(playlistDir, folder)) playlistDir.clear();
-        if (!playlistDir.empty()) writePlaylistMarker(playlistDir);
+        if (!playlistDir.empty()) {
+            playlistName = fileNameOf(playlistDir);
+            if (spotifyDownload) {
+                std::wstring prefix = spotifyFolderPrefix();
+                if (playlistName.compare(0, prefix.size(), prefix) == 0)
+                    playlistName = trimW(playlistName.substr(prefix.size()));
+            }
+            if (playlistName.empty()) playlistName = fileNameOf(playlistDir);
+            writePlaylistMarker(playlistDir, playlistName);
+        }
     }
 
     rescan();
@@ -809,9 +838,11 @@ void App::onDownloadFinished() {
     if (playlistDownload) {
         std::wstring name = activePlaylist >= 0
                                 ? playlists[static_cast<size_t>(activePlaylist)].name
-                                : fileNameOf(playlistDir);
+                                : playlistName;
         if (name.empty()) name = L"playlist";
-        setStatus(L"Imported playlist " + name + L" \u2014 " +
+        setStatus((spotifyDownload ? L"Imported Spotify playlist "
+                                   : L"Imported playlist ") +
+                      name + L" \u2014 " +
                       intToW(static_cast<long long>(found.size())) + L" tracks",
                   6.0);
     } else {

@@ -41,8 +41,9 @@ void printUsage() {
         "\n"
         "  folder            music folder to scan (default: ./music, else current dir)\n"
         "  --volume N        startup volume, 0-100 (percent) or 0.0-1.0\n"
-        "  --download-dir D  folder for YouTube downloads (default: music folder)\n"
+        "  --download-dir D  folder for downloads (default: music folder)\n"
         "  --yt-dlp PATH     yt-dlp executable for YouTube downloads\n"
+        "  --spotdl PATH     spotdl executable for Spotify playlists/albums\n"
         "  --no-color        monochrome output\n"
         "  --no-audio        silent mode (interface + clock, no sound device)\n"
         "  --no-config       ignore saved settings and listening history\n"
@@ -56,8 +57,8 @@ void printUsage() {
         "\n"
         "Keys: SPACE play/pause, ENTER play, UP/DOWN select, N/P next/prev,\n"
         "      LEFT/RIGHT seek, +/- volume, S shuffle, R repeat, T sort,\n"
-        "      B playlists, / filter, U download YouTube link/playlist,\n"
-        "      ? help, Q quit.\n"
+        "      B playlists, / filter, U download YouTube/Spotify link or\n"
+        "      playlist, ? help, Q quit.\n"
         "      The mouse works too.\n"
         "\n"
         "Supported formats: mp3, flac, wav, ogg.\n"
@@ -214,6 +215,9 @@ int runSelfTest(const Options& opt) {
     {
         std::wstring tool = YouTubeDownload::findTool();
         std::printf("yt-dlp: %s\n", tool.empty() ? "not found" : wideToUtf8(tool).c_str());
+        std::wstring spotdl = YouTubeDownload::findSpotdl();
+        std::printf("spotdl: %s\n",
+                    spotdl.empty() ? "not found" : wideToUtf8(spotdl).c_str());
     }
     for (size_t i = 0; i < app.tracks.size() && i < 12; ++i) {
         const Track& t = app.tracks[i];
@@ -511,6 +515,8 @@ int main(int argc, char** argv) {
             opt.downloadDir = args[++i];
         } else if (a == L"--yt-dlp" && i + 1 < args.size()) {
             opt.ytDlp = args[++i];
+        } else if (a == L"--spotdl" && i + 1 < args.size()) {
+            opt.spotdl = args[++i];
         } else if (!a.empty() && a[0] == L'-') {
             std::fprintf(stderr, "unknown option: %s\n", wideToUtf8(a).c_str());
             printUsage();
@@ -543,6 +549,8 @@ int main(int argc, char** argv) {
     opt.folder = absolutePath(folderArg);
     if (!opt.downloadDir.empty()) opt.downloadDir = absolutePath(opt.downloadDir);
     if (!opt.ytDlp.empty() && isRegularFile(opt.ytDlp)) opt.ytDlp = absolutePath(opt.ytDlp);
+    if (!opt.spotdl.empty() && isRegularFile(opt.spotdl))
+        opt.spotdl = absolutePath(opt.spotdl);
 
     if (selfTest) return runSelfTest(opt);
     if (snapshot) return runSnapshot(opt, snapW, snapH);
