@@ -21,9 +21,10 @@ struct Hint {
 
 const Hint kHints[] = {
     {L"SPACE", L"play/pause"},   {L"\u2190\u2192", L"seek"},   {L"\u2191\u2193", L"select"},
-    {L"ENTER", L"play"},         {L"N/P", L"track"},            {L"+/-", L"volume"},
-    {L"/", L"filter"},           {L"U", L"YouTube"},            {L"?", L"help"},
-    {L"Q", L"quit"},
+    {L"ENTER", L"play"},         {L"T", L"sort"},               {L"B", L"playlists"},
+    {L"dd", L"delete"},          {L"re", L"rename"},            {L"C", L"segment"},
+    {L"N/P", L"track"},          {L"+/-", L"volume"},           {L"/", L"filter"},
+    {L"U", L"YouTube"},          {L"?", L"help"},               {L"Q", L"quit"},
 };
 
 const Hint kSearchHints[] = {
@@ -37,6 +38,22 @@ const Hint kUrlHints[] = {
 
 const Hint kDownloadHints[] = {
     {L"DOWNLOADING", L"audio will play when ready"}, {L"Q", L"quit"},
+};
+
+const Hint kDeleteHints[] = {
+    {L"Y", L"delete file"}, {L"N", L"cancel"}, {L"ESC", L"cancel"},
+};
+
+const Hint kSegmentHints[] = {
+    {L"TYPE", L"ss / mm:ss / hh:mm:ss"},
+    {L"ENTER", L"next / set"},
+    {L"ESC", L"cancel"},
+};
+
+const Hint kRenameHints[] = {
+    {L"TYPE", L"new name"},
+    {L"ENTER", L"rename"},
+    {L"ESC", L"cancel"},
 };
 
 std::wstring repeatLabel(RepeatMode m) {
@@ -302,12 +319,19 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
     if (app.download.busy()) {
         static const wchar_t kSpin[4] = {L'|', L'/', L'-', L'\\'};
         int frame = static_cast<int>(app.download.elapsed() * 8.0) & 3;
-        std::wstring label = std::wstring(1, kSpin[frame]) + L" DOWNLOADING";
+        std::wstring what = app.download.isSpotify()
+                                ? L" DOWNLOADING SPOTIFY"
+                                : (app.download.isPlaylist() ? L" DOWNLOADING PLAYLIST"
+                                                             : L" DOWNLOADING");
+        std::wstring label = std::wstring(1, kSpin[frame]) + what;
         c.text(b.x + 2, y, label, Style(theme::accent2, theme::panelAlt, true));
         int x = b.x + 3 + static_cast<int>(label.size());
         int avail = b.x + b.w - 3 - x;
         if (avail > 8) {
-            std::wstring detail = L"fetching audio";
+            std::wstring detail = app.download.isSpotify()
+                                      ? L"matching tracks on YouTube"
+                                      : (app.download.isPlaylist() ? L"fetching every track"
+                                                                   : L"fetching audio");
             c.text(x, y, elide(detail, avail), Style(theme::textDim, theme::panelAlt));
         }
         std::wstring secs = intToW(static_cast<long long>(app.download.elapsed())) + L"s";
@@ -323,7 +347,8 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
     if (queryMax < 4) queryMax = 4;
 
     if (app.urlInput.empty()) {
-        c.text(qx, y, L"paste a YouTube link", Style(theme::textFaint, theme::panelAlt));
+        c.text(qx, y, elide(L"paste a YouTube or Spotify link", queryMax),
+               Style(theme::textFaint, theme::panelAlt));
     } else {
         c.text(qx, y, elide(app.urlInput, queryMax), Style(theme::text, theme::panelAlt, true));
     }
@@ -337,6 +362,67 @@ void drawUrlBar(Canvas& c, const App& app, const Rect& b, int y) {
                     Style(theme::textFaint, theme::panelAlt));
 }
 
+void drawSegmentBar(Canvas& c, const App& app, const Rect& b, int y) {
+    Style bg(theme::text, theme::panelAlt);
+    c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
+
+    bool startStage = app.segmentStage == 0;
+    std::wstring label = startStage ? L"START" : L"END";
+    c.text(b.x + 2, y, label,
+           Style(startStage ? theme::accent : theme::accent2, theme::panelAlt, true));
+
+    int qx = b.x + 8;
+    int rightSpace = b.w >= 58 ? 30 : 0;
+    int queryMax = b.w - 2 - 6 - rightSpace;
+    if (queryMax < 4) queryMax = 4;
+
+    if (app.segmentInput.empty()) {
+        c.text(qx, y, elide(L"timestamp (ss, mm:ss, hh:mm:ss)", queryMax),
+               Style(theme::textFaint, theme::panelAlt));
+    } else {
+        c.text(qx, y, elide(app.segmentInput, queryMax),
+               Style(theme::text, theme::panelAlt, true));
+    }
+    std::wstring shown = elide(app.segmentInput, queryMax);
+    int cx = qx + static_cast<int>(shown.size());
+    if (cx >= qx + queryMax) cx = qx + queryMax - 1;
+    c.set(cx, y, glyph::CURSOR, Style(theme::accent, theme::panelAlt));
+
+    if (b.w >= 58) {
+        std::wstring hint =
+            startStage ? L"ENTER next  ESC cancel" : L"ENTER set  ESC cancel";
+        c.textRight(b.x + b.w - 3, y, hint, Style(theme::textFaint, theme::panelAlt));
+    }
+}
+
+void drawRenameBar(Canvas& c, const App& app, const Rect& b, int y) {
+    Style bg(theme::text, theme::panelAlt);
+    c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
+
+    c.text(b.x + 2, y, L"RENAME", Style(theme::accent2, theme::panelAlt, true));
+
+    int qx = b.x + 9;
+    int rightSpace = b.w >= 54 ? 28 : 0;
+    int queryMax = b.w - 2 - 9 - rightSpace;
+    if (queryMax < 4) queryMax = 4;
+
+    if (app.renameInput.empty()) {
+        c.text(qx, y, elide(L"enter a new name", queryMax),
+               Style(theme::textFaint, theme::panelAlt));
+    } else {
+        c.text(qx, y, elide(app.renameInput, queryMax),
+               Style(theme::text, theme::panelAlt, true));
+    }
+    std::wstring shown = elide(app.renameInput, queryMax);
+    int cx = qx + static_cast<int>(shown.size());
+    if (cx >= qx + queryMax) cx = qx + queryMax - 1;
+    c.set(cx, y, glyph::CURSOR, Style(theme::accent2, theme::panelAlt));
+
+    if (b.w >= 54)
+        c.textRight(b.x + b.w - 3, y, L"ENTER rename  ESC cancel",
+                    Style(theme::textFaint, theme::panelAlt));
+}
+
 void drawPlaylist(Canvas& c, const App& app) {
     const Layout& L = app.layout;
     const Rect& b = L.playlist;
@@ -344,18 +430,32 @@ void drawPlaylist(Canvas& c, const App& app) {
 
     c.fill(b.x + 1, b.y + 1, b.w - 2, b.h - 2, L' ', Style(theme::text, theme::panel));
 
+    bool inPlaylist = app.activePlaylist >= 0 &&
+                      app.activePlaylist < static_cast<int>(app.playlists.size());
+    std::wstring title = L"PLAYLIST";
+    if (inPlaylist) {
+        title += L" " + std::wstring(1, glyph::DOT) + L" " +
+                 app.playlists[static_cast<size_t>(app.activePlaylist)].name;
+    }
+
     std::wstring rightLabel;
     if (!app.query.empty())
         rightLabel = intToW(static_cast<long long>(app.view.size())) + L" MATCHES";
     else
-        rightLabel = intToW(static_cast<long long>(app.tracks.size())) + L" TRACKS";
+        rightLabel = intToW(static_cast<long long>(app.view.size())) + L" TRACKS";
+    rightLabel += L" " + std::wstring(1, glyph::DOT) + L" " +
+                  sortModeLabel(app.sortMode, app.sortAscending);
 
-    c.box(b.x, b.y, b.w, b.h, Style(theme::border, theme::bg), L"PLAYLIST",
+    c.box(b.x, b.y, b.w, b.h, Style(theme::border, theme::bg), title,
           Style(theme::textDim, theme::bg, true), rightLabel, Style(theme::textFaint, theme::bg));
 
     if (L.searchRow >= 0) {
         bool showFilter = (app.searching || !app.query.empty()) && !app.enteringUrl;
-        if (showFilter) {
+        if (app.renaming) {
+            drawRenameBar(c, app, b, L.searchRow);
+        } else if (app.enteringSegment) {
+            drawSegmentBar(c, app, b, L.searchRow);
+        } else if (showFilter) {
             int y = L.searchRow;
             Style bg(theme::text, theme::panelAlt);
             c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
@@ -392,7 +492,13 @@ void drawPlaylist(Canvas& c, const App& app) {
         return;
     }
     if (app.view.empty()) {
-        std::wstring msg = L"No matches for \"" + app.query + L"\"";
+        std::wstring msg;
+        if (!app.query.empty())
+            msg = L"No matches for \"" + app.query + L"\"";
+        else if (inPlaylist)
+            msg = L"This playlist has no tracks";
+        else
+            msg = L"No tracks";
         int y = L.list.y + L.list.h / 2;
         c.text(L.list.x + (L.list.w - static_cast<int>(msg.size())) / 2, y,
                elide(msg, L.list.w - 2), Style(theme::textDim, theme::panel));
@@ -406,16 +512,25 @@ void drawPlaylist(Canvas& c, const App& app) {
     int numW = app.tracks.size() > 99 ? 3 : 2;
     int numX = markerX + 2;
     int titleX = numX + numW + 1;
-    int durX = innerX + innerW - 6;
 
-    int artistW = 0;
-    if (innerW >= 60) artistW = 14;
-    int artistX = durX - 2 - artistW;
-    int titleW = (artistW > 0 ? artistX - 1 : durX - 1) - titleX;
+    int durX = innerX + innerW - 6;
+    int listenW = 0;
+    int listenX = -1;
+    if (innerW >= 64) {
+        listenW = 6;
+        listenX = durX - 2 - listenW;
+    }
+
+    int contentRight = listenX >= 0 ? listenX - 2 : durX - 2;
+    int artistW = innerW >= 60 ? 14 : 0;
+    int artistX = contentRight - artistW + 1;
+    int titleEnd = artistW > 0 ? artistX - 2 : contentRight;
+    int titleW = titleEnd - titleX + 1;
     if (titleW < 12) {
         artistW = 0;
-        artistX = durX;
-        titleW = durX - 1 - titleX;
+        artistX = 0;
+        titleEnd = contentRight;
+        titleW = titleEnd - titleX + 1;
     }
     if (titleW < 4) return;
 
@@ -458,6 +573,12 @@ void drawPlaylist(Canvas& c, const App& app) {
         c.text(titleX, y, elide(t.displayTitle(), titleW), titleSt);
         if (artistW > 0)
             c.text(artistX, y, elide(t.displayArtist(), artistW), artistSt);
+        if (listenX >= 0) {
+            std::wstring listened = formatListened(t.listened);
+            Style listenSt(isCur ? theme::accent2 : theme::textFaint, rowBgColor);
+            c.text(listenX + listenW - static_cast<int>(listened.size()), y, listened,
+                   listenSt);
+        }
         c.text(durX, y, formatTimeList(t.duration), durSt);
     }
 
@@ -609,9 +730,17 @@ void drawModes(Canvas& c, const App& app, const NowGeometry& g, const Rect& b) {
                  true));
     mx += static_cast<int>(rep.size()) + 2;
     std::wstring sh = app.shuffle ? L"SHUFFLE ON" : L"SHUFFLE OFF";
-    if (mx + static_cast<int>(sh.size()) < b.x + b.w - 2)
+    if (mx + static_cast<int>(sh.size()) < b.x + b.w - 2) {
         c.text(mx, g.modeRow, sh,
                Style(app.shuffle ? theme::accent2 : theme::textFaint, theme::panel, true));
+        mx += static_cast<int>(sh.size()) + 2;
+    }
+    if (app.segmentActive) {
+        std::wstring seg = L"LOOP " + formatTime(app.segmentStart) + L"-" +
+                           formatTime(app.segmentEnd);
+        if (mx + static_cast<int>(seg.size()) < b.x + b.w - 2)
+            c.text(mx, g.modeRow, seg, Style(theme::accent2, theme::panel, true));
+    }
 }
 
 void drawUpNext(Canvas& c, const App& app, const NowGeometry& g, const Rect& b, int row) {
@@ -747,13 +876,29 @@ void drawNowPlaying(Canvas& c, const App& app) {
         c.text(g.ix + 1, artistY, elide(subtitle, g.iw - 2),
                Style(theme::textDim, theme::panel));
     }
-    bool yearShown = !g.compact && !t->year.empty() && artistY >= 0 && artistY + 1 < g.visTop;
-    if (yearShown) c.text(g.ix + 1, artistY + 1, t->year, Style(theme::textFaint, theme::panel));
+    // Year and listening history share the line under artist/album.
+    std::wstring extra = t->year;
+    std::wstring listening;
+    if (t->listened >= 1.0) {
+        listening = L"LISTENED " + formatTime(t->listened);
+        if (t->playCount > 0)
+            listening += L" " + std::wstring(1, glyph::DOT) + L" " + intToW(t->playCount) +
+                         (t->playCount == 1 ? L" PLAY" : L" PLAYS");
+    } else if (t->playCount > 0) {
+        listening = intToW(t->playCount) + (t->playCount == 1 ? L" PLAY" : L" PLAYS");
+    } else {
+        listening = L"NOT PLAYED YET";
+    }
+    extra = joinNonEmpty(extra, listening);
+    bool extraShown = !g.compact && !extra.empty() && artistY >= 0 && artistY + 1 < g.visTop;
+    if (extraShown)
+        c.text(g.ix + 1, artistY + 1, elide(extra, g.iw - 2),
+               Style(theme::textFaint, theme::panel));
 
     int upNextY = -1;
     if (g.upNextRow >= 0) {
         int metaEnd = artistY >= 0 ? artistY : g.titleRow;
-        if (yearShown) metaEnd = artistY + 1;
+        if (extraShown) metaEnd = artistY + 1;
         upNextY = metaEnd + 2;
         if (upNextY > g.upNextRow) upNextY = g.upNextRow;
     }
@@ -821,6 +966,19 @@ void drawStatusBar(Canvas& c, const App& app) {
         rightEdge -= static_cast<int>(clock.size()) + 2;
     }
 
+    if (app.timerActive()) {
+        double left = app.limitRemaining();
+        std::wstring label = L"LIMIT " + formatCountdown(left);
+        int need = static_cast<int>(label.size());
+        if (x + need + 2 < rightEdge) {
+            uint32_t timerCol = left <= 60.0
+                                    ? theme::danger
+                                    : (left <= 300.0 ? theme::accent2 : theme::textDim);
+            c.text(x, y, label, Style(timerCol, theme::panelAlt, true));
+            x += need + 2;
+        }
+    }
+
     if (app.download.busy()) {
         static const wchar_t kSpin[4] = {L'|', L'/', L'-', L'\\'};
         int frame = static_cast<int>(app.download.elapsed() * 8.0) & 3;
@@ -853,7 +1011,16 @@ void drawFooter(Canvas& c, const App& app) {
     int y = c.height() - 1;
     if (y <= app.layout.statusRow) return;
     c.fill(0, y, c.width(), 1, L' ', Style(theme::text, theme::bg));
-    if (app.enteringUrl) {
+    if (app.confirmDelete) {
+        drawHints(c, y, kDeleteHints, sizeof(kDeleteHints) / sizeof(kDeleteHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.renaming) {
+        drawHints(c, y, kRenameHints, sizeof(kRenameHints) / sizeof(kRenameHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.enteringSegment) {
+        drawHints(c, y, kSegmentHints, sizeof(kSegmentHints) / sizeof(kSegmentHints[0]), 1,
+                  c.width() - 1);
+    } else if (app.enteringUrl) {
         drawHints(c, y, kUrlHints, sizeof(kUrlHints) / sizeof(kUrlHints[0]), 1,
                   c.width() - 1);
     } else if (app.searching || !app.query.empty()) {
@@ -864,6 +1031,47 @@ void drawFooter(Canvas& c, const App& app) {
                   c.width() - 1);
     } else {
         drawHints(c, y, kHints, sizeof(kHints) / sizeof(kHints[0]), 1, c.width() - 1);
+    }
+}
+
+void drawDeleteConfirm(Canvas& c, const App& app) {
+    c.dim(0, 0, c.width(), c.height(), 0.82);
+
+    int bw = c.width() - 8;
+    if (bw > 74) bw = 74;
+    if (bw < 40) bw = c.width() - 2;
+    int bh = 10;
+    if (bh > c.height() - 2) bh = c.height() - 2;
+    if (bh < 6) return;
+    int bx = (c.width() - bw) / 2;
+    int by = (c.height() - bh) / 2;
+    if (bx < 0) bx = 0;
+    if (by < 0) by = 0;
+
+    c.fill(bx + 1, by + 1, bw - 2, bh - 2, L' ', Style(theme::text, theme::panel));
+    c.box(bx, by, bw, bh, Style(theme::danger, theme::bg), L"DELETE TRACK",
+          Style(theme::danger, theme::bg, true), L"PERMANENT",
+          Style(theme::textFaint, theme::bg));
+
+    const Track* t = app.deleteTarget();
+    std::wstring title = t ? t->displayTitle() : L"selected track";
+    c.text(bx + 3, by + 2, elide(L"Delete \"" + title + L"\"?", bw - 6),
+           Style(theme::text, theme::panel, true));
+
+    if (bh >= 10 && t) {
+        std::wstring sub = t->displayArtist();
+        if (!t->album.empty()) sub = joinNonEmpty(sub, t->album);
+        c.text(bx + 3, by + 3, elide(sub, bw - 6),
+               Style(theme::textDim, theme::panel));
+        c.text(bx + 3, by + 5, elide(t->path, bw - 6),
+               Style(theme::textFaint, theme::panel));
+        c.text(bx + 3, by + 7, L"This permanently deletes the file.",
+               Style(theme::danger, theme::panel));
+        c.text(bx + 3, by + 8, L"Y delete    N / ESC cancel",
+               Style(theme::accent, theme::panel, true));
+    } else {
+        c.text(bx + 3, by + bh - 2, L"Y delete    N / ESC cancel",
+               Style(theme::accent, theme::panel, true));
     }
 }
 
@@ -906,7 +1114,7 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, rx, y, L"R", L"repeat off/all/one", 9);
         ++y;
         drawKeyLine(c, lx, y, L"N / P", L"next / previous", 9);
-        drawKeyLine(c, rx, y, L"M", L"mute", 9);
+        drawKeyLine(c, rx, y, L"T", L"sort (shift reverse)", 9);
         ++y;
         drawKeyLine(c, lx, y, L"\u2190 / \u2192", L"seek 5s (shift 30s)", 9);
         drawKeyLine(c, rx, y, L"+ / -", L"volume", 9);
@@ -920,14 +1128,15 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, lx, y, L"/", L"filter library", 9);
         drawKeyLine(c, rx, y, L"2X", L"play track", 9);
         ++y;
-        drawKeyLine(c, lx, y, L"F5", L"rescan folder", 9);
+        drawKeyLine(c, lx, y, L"B / F5", L"playlists / rescan", 9);
         drawKeyLine(c, rx, y, L"BAR", L"seek", 9);
         ++y;
-        drawKeyLine(c, lx, y, L"ESC", L"clear filter", 9);
+        drawKeyLine(c, lx, y, L"dd / re", L"delete / rename", 9);
         drawKeyLine(c, rx, y, L"WHEEL", L"scroll list", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
-        drawKeyLine(c, rx, y, L"U", L"YouTube URL", 9);
+        drawKeyLine(c, rx, y, L"U", L"YouTube / Spotify", 9);
+        if (bh >= 18) drawKeyLine(c, lx, y + 1, L"C / X", L"segment / clear", 9);
     } else {
         drawKeyLine(c, lx, y, L"SPACE", L"play / pause", 9);
         ++y;
@@ -940,7 +1149,7 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);
     }
 
-    if (by + bh - 2 > y) {
+    if (bh < 18 && by + bh - 2 > y) {
         std::wstring tip = L"music library: " + app.folder;
         c.text(lx, by + bh - 2, elide(tip, bw - 6), Style(theme::textFaint, theme::panel));
     }
@@ -1011,6 +1220,7 @@ void renderApp(Canvas& canvas, const App& app) {
     if (app.layout.now.valid()) drawNowPlaying(canvas, app);
     drawStatusBar(canvas, app);
     drawFooter(canvas, app);
+    if (app.confirmDelete) drawDeleteConfirm(canvas, app);
     if (app.showHelp) drawHelp(canvas, app);
 }
 

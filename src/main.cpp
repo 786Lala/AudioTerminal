@@ -41,11 +41,14 @@ void printUsage() {
         "\n"
         "  folder            music folder to scan (default: ./music, else current dir)\n"
         "  --volume N        startup volume, 0-100 (percent) or 0.0-1.0\n"
-        "  --download-dir D  folder for YouTube downloads (default: music folder)\n"
+        "  --download-dir D  folder for downloads (default: music folder)\n"
         "  --yt-dlp PATH     yt-dlp executable for YouTube downloads\n"
+        "  --spotdl PATH     spotdl executable for Spotify playlists/albums\n"
         "  --no-color        monochrome output\n"
         "  --no-audio        silent mode (interface + clock, no sound device)\n"
-        "  --no-config       ignore the saved settings file\n"
+        "  --no-config       ignore saved settings and listening history\n"
+        "  --timer MIN       close after MIN minutes of use (0 disables)\n"
+        "  --cooldown MIN    block startup for MIN minutes after the timer ends\n"
         "  --self-test       run the built-in smoke test and render sample frames\n"
         "  --snapshot [WxH]  render one frame to build/frame.txt and exit\n"
         "  --size WxH        frame size for --snapshot (default 122x40)\n"
@@ -53,8 +56,9 @@ void printUsage() {
         "  --version         show version\n"
         "\n"
         "Keys: SPACE play/pause, ENTER play, UP/DOWN select, N/P next/prev,\n"
-        "      LEFT/RIGHT seek, +/- volume, S shuffle, R repeat, / filter,\n"
-        "      U download a YouTube link, ? help, Q quit.\n"
+        "      LEFT/RIGHT seek, +/- volume, S shuffle, R repeat, T sort,\n"
+        "      B playlists, / filter, dd delete, re rename, U download\n"
+        "      YouTube/Spotify link or playlist, ? help, Q quit.\n"
         "      The mouse works too.\n"
         "\n"
         "Supported formats: mp3, flac, wav, ogg.\n"
@@ -71,6 +75,39 @@ bool parseVolume(const std::wstring& s, float* out) {
     if (v < 0.0) v = 0.0;
     if (v > 1.0) v = 1.0;
     *out = static_cast<float>(v);
+    return true;
+}
+
+// Duration for --timer/--cooldown. A bare number means minutes; `s`, `m` and
+// `h` suffixes select seconds, minutes and hours.
+bool parseDuration(const std::wstring& s, int* out) {
+    std::wstring t = trimW(s);
+    if (t.empty()) return false;
+
+    double multiplier = 60.0;
+    wchar_t last = t[t.size() - 1];
+    if (last == L's' || last == L'S') {
+        multiplier = 1.0;
+        t.erase(t.size() - 1);
+    } else if (last == L'm' || last == L'M') {
+        multiplier = 60.0;
+        t.erase(t.size() - 1);
+    } else if (last == L'h' || last == L'H') {
+        multiplier = 3600.0;
+        t.erase(t.size() - 1);
+    }
+
+    t = trimW(t);
+    if (t.empty()) return false;
+    wchar_t* end = NULL;
+    double value = wcstod(t.c_str(), &end);
+    if (end == t.c_str() || end == NULL || *end != 0) return false;
+    if (value != value || value < 0.0) return false;
+
+    double seconds = value * multiplier;
+    double cap = 7.0 * 24.0 * 3600.0;
+    if (seconds > cap) seconds = cap;
+    *out = static_cast<int>(seconds + 0.5);
     return true;
 }
 
@@ -139,7 +176,11 @@ int runSnapshot(const Options& opt, int width, int height) {
     }
     makeDirectory(L"build");
     Options o = opt;
+    o.loadConfig = false;
     o.saveConfig = false;
+    o.ignoreCooldown = true;
+    o.timerSeconds = 0;
+    o.cooldownSeconds = 0;
     o.audio = false;  // a still frame never needs the sound device
     App app;
     app.init(o);
@@ -163,6 +204,9 @@ int runSelfTest(const Options& opt) {
     o.loadConfig = false;
     o.saveConfig = false;
     o.color = false;
+    o.ignoreCooldown = true;
+    o.timerSeconds = 0;
+    o.cooldownSeconds = 0;
 
     App app;
     app.init(o);
@@ -171,6 +215,9 @@ int runSelfTest(const Options& opt) {
     {
         std::wstring tool = YouTubeDownload::findTool();
         std::printf("yt-dlp: %s\n", tool.empty() ? "not found" : wideToUtf8(tool).c_str());
+        std::wstring spotdl = YouTubeDownload::findSpotdl();
+        std::printf("spotdl: %s\n",
+                    spotdl.empty() ? "not found" : wideToUtf8(spotdl).c_str());
     }
     for (size_t i = 0; i < app.tracks.size() && i < 12; ++i) {
         const Track& t = app.tracks[i];
@@ -183,6 +230,37 @@ int runSelfTest(const Options& opt) {
         std::printf("FAIL: no tracks found in %s\n", wideToUtf8(opt.folder).c_str());
         app.shutdown();
         return 1;
+    }
+
+    int parsed = 0;
+    bool timerParse = parseDuration(L"5m", &parsed) && parsed == 300 &&
+                      parseDuration(L"90s", &parsed) && parsed == 90 &&
+                      parseDuration(L"1.5", &parsed) && parsed == 90 &&
+                      parseDuration(L"2h", &parsed) && parsed == 7200 &&
+                      !parseDuration(L"nope", &parsed);
+    std::printf("timer parse: %s\n", timerParse ? "ok" : "FAILED");
+    if (!timerParse) ok = false;
+
+    // A marker file in a folder must be discovered as a downloadable playlist.
+    {
+        std::wstring root = buildFile(L"playlist-test");
+        std::wstring dir = joinPath(root, L"My Playlist");
+        makeDirectories(dir);
+        std::wstring marker = joinPath(dir, L".minitune-playlist");
+        FILE* f = wfopenW(marker.c_str(), L"wb");
+        if (f) {
+            std::fputs("My Playlist\n", f);
+            std::fclose(f);
+        }
+        std::vector<Track> playlistTracks;
+        std::vector<Playlist> foundPlaylists;
+        std::wstring playlistError;
+        scanMusic(root, playlistTracks, &playlistError, &foundPlaylists);
+        bool playlistScan =
+            foundPlaylists.size() == 1 && foundPlaylists[0].name == L"My Playlist";
+        std::printf("playlist scan: %s\n", playlistScan ? "ok" : "FAILED");
+        if (!playlistScan) ok = false;
+        removeFile(marker);
     }
 
     Canvas canvas;
@@ -214,6 +292,47 @@ int runSelfTest(const Options& opt) {
     std::printf("spectrum peak=%.2f\n", peak);
     if (app.audio.hasDevice() && peak < 0.05) {
         std::printf("FAIL: visualizer has no signal\n");
+        ok = false;
+    }
+
+    // Listening history should have accumulated while the track was playing.
+    std::printf("listened=%.2fs plays=%d\n", app.tracks[0].listened,
+                app.tracks[0].playCount);
+    if (app.tracks[0].listened < 0.5 || app.tracks[0].playCount < 1) {
+        std::printf("FAIL: listening time was not tracked\n");
+        ok = false;
+    }
+
+    // The listening store must round-trip paths containing separators and tabs.
+    {
+        std::vector<ListenStat> written;
+        ListenStat sample;
+        sample.path = L"music\\track\tone\nname.mp3";
+        sample.seconds = 125.0;
+        sample.plays = 7;
+        sample.lastPlayed = 1700000000.0;
+        written.push_back(sample);
+
+        std::wstring storeFile = buildFile(L"listen-test.dat");
+        std::vector<ListenStat> read;
+        bool saved = saveListenStats(storeFile, written);
+        bool loaded = saved && loadListenStats(storeFile, read);
+        bool same = loaded && read.size() == 1 && read[0].path == sample.path &&
+                    read[0].seconds == sample.seconds && read[0].plays == sample.plays;
+        std::printf("listen store: %s\n", same ? "ok" : "FAILED");
+        if (!same) ok = false;
+        removeFile(storeFile);
+    }
+
+    // T cycles the playlist ordering; four presses reach "most listened".
+    for (int i = 0; i < 4; ++i) app.handleInput(makeKey(L't', 0));
+    std::printf("sort: %s\n",
+                wideToUtf8(sortModeLabel(app.sortMode, app.sortAscending)).c_str());
+    if (app.sortMode != kSortListened) {
+        std::printf("FAIL: sort mode did not cycle\n");
+        ok = false;
+    } else if (app.view.empty() || app.view[0] != 0) {
+        std::printf("FAIL: most-listened order is wrong\n");
         ok = false;
     }
 
@@ -293,6 +412,24 @@ int runSelfTest(const Options& opt) {
         ok = false;
     }
 
+    // dd asks for confirmation; N must cancel without deleting the file.
+    app.handleInput(makeKey(L'd', 0));
+    app.handleInput(makeKey(L'd', 0));
+    bool deleteAsked = app.confirmDelete && !app.deletePath.empty();
+    std::wstring deletePath = app.deletePath;
+    if (deleteAsked) {
+        Canvas confirmCanvas;
+        confirmCanvas.resize(122, 40);
+        app.draw(confirmCanvas);
+        printFrame(confirmCanvas, buildFile(L"frame-delete.txt"));
+    }
+    app.handleInput(makeKey(L'n', 0));
+    bool deleteCancelled = !app.confirmDelete && app.deletePath.empty();
+    bool fileStillThere = !deletePath.empty() && pathExists(deletePath);
+    std::printf("delete confirm: %s\n",
+                deleteAsked && deleteCancelled && fileStillThere ? "ok" : "FAILED");
+    if (!deleteAsked || !deleteCancelled || !fileStillThere) ok = false;
+
     // The YouTube URL bar can be opened, typed into and cancelled offline.
     app.handleInput(makeKey(L'u', 0));
     bool urlEntry = app.enteringUrl;
@@ -332,6 +469,51 @@ int runSelfTest(const Options& opt) {
         app.repeat = kRepeatAll;
     }
 
+    // Segment entry, timestamp parsing and A-B looping.
+    {
+        app.audio.pause();
+        app.handleInput(makeKey(L'c', 0));
+        bool segEntry = app.enteringSegment;
+        const wchar_t* startText = L"0";
+        for (const wchar_t* p = startText; *p; ++p) app.handleInput(makeKey(0, *p));
+        app.handleInput(makeKey(VK_RETURN, 0));
+        const wchar_t* endText = L"0.2";
+        for (const wchar_t* p = endText; *p; ++p) app.handleInput(makeKey(0, *p));
+        app.handleInput(makeKey(VK_RETURN, 0));
+
+        bool segSet = app.segmentActive && app.segmentStart == 0.0 &&
+                      app.segmentEnd > 0.19 && app.segmentEnd < 0.21;
+        if (segSet) {
+            double minPos = 999.0;
+            double maxPos = 0.0;
+            for (int i = 0; i < 40; ++i) {
+                app.tick();
+                sleepMs(20);
+                double pos = app.audio.position();
+                if (pos < minPos) minPos = pos;
+                if (pos > maxPos) maxPos = pos;
+            }
+            bool looped = app.segmentActive && maxPos < 0.5 && minPos < 0.15;
+            std::printf("segment loop: %s (%.2f-%.2f)\n", looped ? "ok" : "FAILED",
+                        minPos, maxPos);
+            if (!looped) ok = false;
+        } else {
+            std::printf("FAIL: segment entry did not set the loop\n");
+            ok = false;
+        }
+
+        app.handleInput(makeKey(L'x', 0));
+        if (app.segmentActive) {
+            std::printf("FAIL: segment did not clear\n");
+            ok = false;
+        }
+        app.audio.pause();
+        if (!segEntry) {
+            std::printf("FAIL: C did not open segment entry\n");
+            ok = false;
+        }
+    }
+
     // Silent fallback sanity: no device still reports a duration and clock.
     if (!app.audio.hasDevice()) {
         std::printf("note: running without an audio device (silent mode)\n");
@@ -354,6 +536,8 @@ int main(int argc, char** argv) {
     bool smoke = false;
     int snapW = 122, snapH = 40;
     bool badVolume = false;
+    bool badTimer = false;
+    bool badCooldown = false;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const std::wstring& a = args[i];
@@ -384,10 +568,18 @@ int main(int argc, char** argv) {
             }
         } else if (a == L"--volume" && i + 1 < args.size()) {
             badVolume = !parseVolume(args[++i], &opt.volume);
+        } else if (a == L"--timer" || a == L"--limit") {
+            if (i + 1 >= args.size() || !parseDuration(args[++i], &opt.timerSeconds))
+                badTimer = true;
+        } else if (a == L"--cooldown") {
+            if (i + 1 >= args.size() || !parseDuration(args[++i], &opt.cooldownSeconds))
+                badCooldown = true;
         } else if (a == L"--download-dir" && i + 1 < args.size()) {
             opt.downloadDir = args[++i];
         } else if (a == L"--yt-dlp" && i + 1 < args.size()) {
             opt.ytDlp = args[++i];
+        } else if (a == L"--spotdl" && i + 1 < args.size()) {
+            opt.spotdl = args[++i];
         } else if (!a.empty() && a[0] == L'-') {
             std::fprintf(stderr, "unknown option: %s\n", wideToUtf8(a).c_str());
             printUsage();
@@ -400,6 +592,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid volume\n");
         return 2;
     }
+    if (badTimer) {
+        std::fprintf(stderr,
+                     "invalid timer (use minutes, or a suffix such as 90s, 5m, 1h)\n");
+        return 2;
+    }
+    if (badCooldown) {
+        std::fprintf(stderr,
+                     "invalid cooldown (use minutes, or a suffix such as 90s, 5m, 1h)\n");
+        return 2;
+    }
 
     if (folderArg.empty()) {
         if (isDirectory(L"music"))
@@ -410,6 +612,8 @@ int main(int argc, char** argv) {
     opt.folder = absolutePath(folderArg);
     if (!opt.downloadDir.empty()) opt.downloadDir = absolutePath(opt.downloadDir);
     if (!opt.ytDlp.empty() && isRegularFile(opt.ytDlp)) opt.ytDlp = absolutePath(opt.ytDlp);
+    if (!opt.spotdl.empty() && isRegularFile(opt.spotdl))
+        opt.spotdl = absolutePath(opt.spotdl);
 
     if (selfTest) return runSelfTest(opt);
     if (snapshot) return runSnapshot(opt, snapW, snapH);
@@ -432,6 +636,13 @@ int main(int argc, char** argv) {
 
     App app;
     app.init(opt);
+
+    if (app.blockedByCooldown()) {
+        app.shutdown();
+        term.shutdown();
+        std::printf("%s\n", wideToUtf8(app.exitMessage).c_str());
+        return 1;
+    }
 
     Canvas canvas;
     canvas.resize(term.cols(), term.rows());
@@ -492,6 +703,8 @@ int main(int argc, char** argv) {
 
     app.shutdown();
     term.shutdown();
+    if (app.timeLimitReached() && !app.exitMessage.empty())
+        std::printf("%s\n", wideToUtf8(app.exitMessage).c_str());
     return 0;
 }
 

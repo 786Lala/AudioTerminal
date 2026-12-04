@@ -78,6 +78,7 @@ std::wstring absolutePath(const std::wstring& path);
 bool makeDirectory(const std::wstring& path);
 bool makeDirectories(const std::wstring& path);
 bool removeFile(const std::wstring& path);
+bool renamePath(const std::wstring& from, const std::wstring& to);
 bool isRegularFile(const std::wstring& path);
 bool isDirectoryPath(const std::wstring& path);
 void sleepMs(int ms);
@@ -253,6 +254,31 @@ inline std::wstring toLowerW(std::wstring s) {
     return s;
 }
 
+// Key used to match a track across scans/sessions. Windows paths are
+// case-insensitive, so they are folded; POSIX paths are compared exactly.
+inline std::wstring pathKey(const std::wstring& path) {
+#ifdef _WIN32
+    return toLowerW(path);
+#else
+    return path;
+#endif
+}
+
+// True when `path` is `dir` itself or lives anywhere below it.
+inline bool pathIsInside(const std::wstring& path, const std::wstring& dir) {
+    if (dir.empty()) return true;
+    std::wstring base = dir;
+    while (base.size() > 1 &&
+           (base[base.size() - 1] == L'\\' || base[base.size() - 1] == L'/'))
+        base.erase(base.size() - 1);
+    if (base == L"/") return !path.empty() && path[0] == L'/';
+    if (path.size() < base.size()) return false;
+    if (pathKey(path.substr(0, base.size())) != pathKey(base)) return false;
+    if (path.size() == base.size()) return true;
+    wchar_t c = path[base.size()];
+    return c == L'\\' || c == L'/';
+}
+
 // Case-insensitive substring match.
 inline bool containsNoCase(const std::wstring& hay, const std::wstring& needle) {
     if (needle.empty()) return true;
@@ -325,6 +351,35 @@ inline std::wstring formatTimeList(double seconds) {
     std::wstring ms = intToW(m);
     while (ms.size() < 2) ms = L"0" + ms;
     return ms + L":" + pad2(s);
+}
+
+// Folder prefix used for Spotify downloads. Kept in one place so the
+// downloader and the playlist scanner agree.
+inline std::wstring spotifyFolderPrefix() { return L"Spotify - "; }
+
+// Clock-style countdown without the track-length safety cap, for session
+// timers and cooldowns. Always h:mm:ss once it reaches an hour.
+inline std::wstring formatCountdown(double seconds) {
+    if (!(seconds > 0.0)) seconds = 0.0;
+    long long total = static_cast<long long>(seconds + 0.5);
+    long long h = total / 3600;
+    long long m = (total % 3600) / 60;
+    long long s = total % 60;
+    if (h > 0) return intToW(h) + L":" + pad2(m) + L":" + pad2(s);
+    return pad2(m) + L":" + pad2(s);
+}
+
+// Compact total listening time for the track list. Under an hour it is
+// mm:ss (matching the duration column); longer spans use "1h05".
+inline std::wstring formatListened(double seconds) {
+    if (!(seconds >= 1.0)) return L"--:--";
+    long long total = static_cast<long long>(seconds + 0.5);
+    long long h = total / 3600;
+    long long m = (total % 3600) / 60;
+    long long s = total % 60;
+    if (h >= 100) return L"99h+";
+    if (h > 0) return intToW(h) + L"h" + pad2(m);
+    return pad2(m) + L":" + pad2(s);
 }
 
 // Natural, case-insensitive filename comparison ("track 2" < "track 10").

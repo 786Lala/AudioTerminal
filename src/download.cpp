@@ -165,6 +165,30 @@ std::wstring lastLine(const std::wstring& path) {
     return trimW(text);
 }
 
+void readFileLines(const std::wstring& path, std::vector<std::wstring>& out) {
+    out.clear();
+    FILE* f = wfopenW(path, L"rb");
+    if (!f) return;
+
+    std::string data;
+    char chunk[4096];
+    size_t n = 0;
+    while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0) data.append(chunk, n);
+    std::fclose(f);
+
+    std::wstring text = utf8ToWide(data);
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t nl = text.find(L'\n', start);
+        std::wstring line =
+            text.substr(start, nl == std::wstring::npos ? std::wstring::npos : nl - start);
+        line = trimW(line);
+        if (!line.empty()) out.push_back(line);
+        if (nl == std::wstring::npos) break;
+        start = nl + 1;
+    }
+}
+
 std::wstring friendlyError(const std::wstring& raw) {
     if (raw.empty()) return L"yt-dlp failed";
     if (containsNoCase(raw, L"ffmpeg"))
@@ -231,7 +255,12 @@ HANDLE spawnLogged(const std::wstring& exe, const std::wstring& cmd,
 }  // namespace
 
 YouTubeDownload::YouTubeDownload()
-    : phase_(kDownloadIdle), aux_(kAuxNone), retried_(false), process_(NULL) {}
+    : phase_(kDownloadIdle),
+      playlist_(false),
+      spotify_(false),
+      aux_(kAuxNone),
+      retried_(false),
+      process_(NULL) {}
 
 YouTubeDownload::~YouTubeDownload() { stop(); }
 
@@ -265,27 +294,75 @@ std::wstring YouTubeDownload::findTool() {
     return std::wstring();
 }
 
-bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputDir) {
+std::wstring YouTubeDownload::findSpotdl() {
+    std::wstring env = environment(L"MINITUNE_SPOTDL");
+    if (!env.empty() && isFile(env)) return env;
+
+    const wchar_t* names[2] = {L"spotdl.exe", L"spotdl"};
+    for (int i = 0; i < 2; ++i) {
+        std::wstring exe = findNearPlayer(names[i]);
+        if (!exe.empty()) return exe;
+    }
+
+    std::wstring managed = cacheDirectory() + L"\\spotdl.exe";
+    if (isFile(managed)) return managed;
+
+    std::wstring data = environment(L"LOCALAPPDATA");
+    if (!data.empty()) {
+        for (int i = 0; i < 2; ++i) {
+            std::wstring p = data + L"\\MiniTune\\bin\\" + names[i];
+            if (isFile(p)) return p;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        std::wstring path = searchPath(names[i]);
+        if (!path.empty()) return path;
+    }
+    return std::wstring();
+}
+
+bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputDir,
+                            bool playlist, bool spotify) {
     reset();
 
     url_ = url;
     outputDir_ = outputDir;
+    spotify_ = spotify;
+    playlist_ = playlist || spotify;
     retried_ = false;
 
-    if (tool_.empty()) tool_ = findTool();
-    if (!tool_.empty() && !isFile(tool_)) {
-        std::wstring found = searchPath(tool_.c_str());
-        if (!found.empty()) tool_ = found;
-    }
-    if (tool_.empty() || !isFile(tool_)) {
-        phase_ = kDownloadFailed;
-        error_ = L"yt-dlp not found - install it or use --yt-dlp PATH";
-        return false;
-    }
-    {
-        wchar_t full[MAX_PATH * 2];
-        DWORD n = ::GetFullPathNameW(tool_.c_str(), MAX_PATH * 2, full, NULL);
-        if (n > 0 && n < MAX_PATH * 2) tool_.assign(full, n);
+    if (spotify_) {
+        if (spotdl_.empty()) spotdl_ = findSpotdl();
+        if (!spotdl_.empty() && !isFile(spotdl_)) {
+            std::wstring found = searchPath(spotdl_.c_str());
+            if (!found.empty()) spotdl_ = found;
+        }
+        if (spotdl_.empty() || !isFile(spotdl_)) {
+            phase_ = kDownloadFailed;
+            error_ = L"spotdl not found - install it or use --spotdl PATH";
+            return false;
+        }
+        {
+            wchar_t full[MAX_PATH * 2];
+            DWORD n = ::GetFullPathNameW(spotdl_.c_str(), MAX_PATH * 2, full, NULL);
+            if (n > 0 && n < MAX_PATH * 2) spotdl_.assign(full, n);
+        }
+    } else {
+        if (tool_.empty()) tool_ = findTool();
+        if (!tool_.empty() && !isFile(tool_)) {
+            std::wstring found = searchPath(tool_.c_str());
+            if (!found.empty()) tool_ = found;
+        }
+        if (tool_.empty() || !isFile(tool_)) {
+            phase_ = kDownloadFailed;
+            error_ = L"yt-dlp not found - install it or use --yt-dlp PATH";
+            return false;
+        }
+        {
+            wchar_t full[MAX_PATH * 2];
+            DWORD n = ::GetFullPathNameW(tool_.c_str(), MAX_PATH * 2, full, NULL);
+            if (n > 0 && n < MAX_PATH * 2) tool_.assign(full, n);
+        }
     }
 
     if (!isDirectory(outputDir_)) {
@@ -306,6 +383,7 @@ bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputD
 
     std::wstring suffix = L"-" + intToW(static_cast<long long>(::GetCurrentProcessId()));
     resultFile_ = cacheDir_ + L"\\result" + suffix + L".txt";
+    m3uFile_ = cacheDir_ + L"\\spotify" + suffix + L".m3u8";
     outLog_ = cacheDir_ + L"\\last-download.out";
     errLog_ = cacheDir_ + L"\\last-download.err";
 
@@ -313,17 +391,27 @@ bool YouTubeDownload::start(const std::wstring& url, const std::wstring& outputD
 }
 
 bool YouTubeDownload::launchDownload() {
+    if (spotify_) return launchSpotify();
+
     ::DeleteFileW(resultFile_.c_str());
     ::DeleteFileW(outLog_.c_str());
     ::DeleteFileW(errLog_.c_str());
 
-    std::wstring outputTemplate = outputDir_;
-    if (!outputTemplate.empty() && outputTemplate[outputTemplate.size() - 1] != L'\\')
-        outputTemplate += L'\\';
-    outputTemplate += L"%(title)s [%(id)s].%(ext)s";
+    std::wstring outputTemplate;
+    if (playlist_) {
+        outputTemplate = joinPath(outputDir_, L"%(playlist_title)s");
+        outputTemplate += pathSeparator();
+        outputTemplate += L"%(playlist_index)02d - %(title)s [%(id)s].%(ext)s";
+    } else {
+        outputTemplate = joinPath(outputDir_, L"%(title)s [%(id)s].%(ext)s");
+    }
 
     std::wstring cmd = quoteArg(tool_);
-    cmd += L" --no-playlist --no-warnings --newline";
+    if (playlist_)
+        cmd += L" --yes-playlist --ignore-errors";
+    else
+        cmd += L" --no-playlist";
+    cmd += L" --no-warnings --newline";
     cmd += L" --extract-audio --audio-format mp3 --audio-quality 0 --embed-metadata";
     cmd += L" --trim-filenames 120 --force-overwrites";
     cmd += L" --print-to-file after_move:filepath ";
@@ -350,6 +438,41 @@ bool YouTubeDownload::launchDownload() {
     phase_ = kDownloadRunning;
     started_ = Clock::now();
     result_.clear();
+    error_.clear();
+    return true;
+}
+
+bool YouTubeDownload::launchSpotify() {
+    ::DeleteFileW(m3uFile_.c_str());
+    ::DeleteFileW(outLog_.c_str());
+    ::DeleteFileW(errLog_.c_str());
+
+    std::wstring outputTemplate =
+        joinPath(outputDir_, spotifyFolderPrefix() + L"{list-name}");
+    outputTemplate += pathSeparator();
+    outputTemplate += L"{list-position} - {artists} - {title}.{output-ext}";
+
+    std::wstring cmd = quoteArg(spotdl_);
+    cmd += L" download --format mp3";
+    cmd += L" --output ";
+    cmd += quoteArg(outputTemplate);
+    cmd += L" --m3u ";
+    cmd += quoteArg(m3uFile_);
+    cmd += L" -- ";
+    cmd += quoteArg(url_);
+
+    HANDLE process = spawnLogged(spotdl_, cmd, outputDir_, outLog_, errLog_);
+    if (!process) {
+        phase_ = kDownloadFailed;
+        error_ = L"could not start spotdl (error " + intToW(::GetLastError()) + L")";
+        return false;
+    }
+
+    process_ = process;
+    phase_ = kDownloadRunning;
+    started_ = Clock::now();
+    result_.clear();
+    results_.clear();
     error_.clear();
     return true;
 }
@@ -409,6 +532,10 @@ void YouTubeDownload::stop() {
         ::DeleteFileW(resultFile_.c_str());
         resultFile_.clear();
     }
+    if (!m3uFile_.empty()) {
+        ::DeleteFileW(m3uFile_.c_str());
+        m3uFile_.clear();
+    }
     if (phase_ == kDownloadRunning) phase_ = kDownloadIdle;
 }
 
@@ -440,11 +567,58 @@ void YouTubeDownload::poll() {
         return;
     }
 
-    std::wstring path = lastLine(resultFile_);
+    if (spotify_) {
+        std::vector<std::wstring> lines;
+        readFileLines(m3uFile_, lines);
+        std::wstring m3uDir = directoryOf(m3uFile_);
+        ::DeleteFileW(m3uFile_.c_str());
+
+        std::vector<std::wstring> good;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::wstring line = lines[i];
+            if (line.empty() || line[0] == L'#') continue;
+            std::wstring path = line;
+            if (!pathExists(path)) path = joinPath(outputDir_, line);
+            if (!pathExists(path)) path = joinPath(m3uDir, line);
+            if (pathExists(path)) good.push_back(path);
+        }
+
+        if (!good.empty()) {
+            results_ = good;
+            result_ = good.back();
+            error_.clear();
+            phase_ = kDownloadDone;
+            return;
+        }
+
+        if (exitedOk) {
+            phase_ = kDownloadFailed;
+            error_ = L"spotdl did not report any downloaded tracks";
+            return;
+        }
+
+        std::wstring detail = lastLine(errLog_);
+        if (detail.empty()) detail = lastLine(outLog_);
+        if (detail.empty() && code != 0)
+            detail = L"spotdl exited with code " + intToW(code);
+        phase_ = kDownloadFailed;
+        error_ = friendlyError(detail);
+        return;
+    }
+
+    std::vector<std::wstring> paths;
+    readFileLines(resultFile_, paths);
     ::DeleteFileW(resultFile_.c_str());
 
-    if (exitedOk && !path.empty() && pathExists(path)) {
-        result_ = path;
+    std::vector<std::wstring> good;
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (pathExists(paths[i])) good.push_back(paths[i]);
+
+    // A playlist may be considered successful even when yt-dlp reported an
+    // error for one deleted/private item, as long as files were produced.
+    if (!good.empty() && (exitedOk || playlist_)) {
+        results_ = good;
+        result_ = good.back();
         error_.clear();
         phase_ = kDownloadDone;
         return;
@@ -452,8 +626,8 @@ void YouTubeDownload::poll() {
 
     if (exitedOk) {
         phase_ = kDownloadFailed;
-        error_ = path.empty() ? L"yt-dlp did not report an output file"
-                              : L"downloaded file is missing: " + path;
+        error_ = paths.empty() ? L"yt-dlp did not report an output file"
+                               : L"downloaded file is missing: " + paths.back();
         return;
     }
 
@@ -477,7 +651,10 @@ void YouTubeDownload::reset() {
     aux_ = kAuxNone;
     retried_ = false;
     result_.clear();
+    results_.clear();
     error_.clear();
+    playlist_ = false;
+    spotify_ = false;
 }
 
 double YouTubeDownload::elapsed() const {
