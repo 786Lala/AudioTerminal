@@ -78,6 +78,7 @@ std::wstring absolutePath(const std::wstring& path);
 bool makeDirectory(const std::wstring& path);
 bool makeDirectories(const std::wstring& path);
 bool removeFile(const std::wstring& path);
+bool renamePath(const std::wstring& from, const std::wstring& to);
 bool isRegularFile(const std::wstring& path);
 bool isDirectoryPath(const std::wstring& path);
 void sleepMs(int ms);

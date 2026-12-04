@@ -193,6 +193,7 @@ or on Linux:
 | `B` | Cycle the library and downloaded playlist sections |
 | `Shift+B` | Cycle playlist sections backwards |
 | `dd` / `Delete` | Delete the selected track file (asks for confirmation) |
+| `re` | Rename the selected track file, or the active playlist in a playlist section |
 | `C` | Set a start/end timestamp segment and loop it |
 | `X` | Clear the active segment loop |
 | `/` | Filter by title, artist or album |
@@ -290,7 +291,9 @@ original playlist order.
 
 A playlist section is a folder containing a `.minitune-playlist` marker.
 MiniTune creates the marker when a playlist download finishes. Deleting the
-folder removes the section on the next scan. Playlist folders are discovered
+folder removes the section on the next scan. Press `re` while a playlist is
+active to rename its folder and marker; from the library view, `re` renames the
+selected track file instead. Playlist folders are discovered
 under the scanned music folder; a custom `--download-dir` outside the library
 is still played, but may not appear as a section.
 

@@ -22,9 +22,9 @@ struct Hint {
 const Hint kHints[] = {
     {L"SPACE", L"play/pause"},   {L"\u2190\u2192", L"seek"},   {L"\u2191\u2193", L"select"},
     {L"ENTER", L"play"},         {L"T", L"sort"},               {L"B", L"playlists"},
-    {L"dd", L"delete"},          {L"C", L"segment"},            {L"N/P", L"track"},
-    {L"+/-", L"volume"},         {L"/", L"filter"},             {L"U", L"YouTube"},
-    {L"?", L"help"},             {L"Q", L"quit"},
+    {L"dd", L"delete"},          {L"re", L"rename"},            {L"C", L"segment"},
+    {L"N/P", L"track"},          {L"+/-", L"volume"},           {L"/", L"filter"},
+    {L"U", L"YouTube"},          {L"?", L"help"},               {L"Q", L"quit"},
 };
 
 const Hint kSearchHints[] = {
@@ -47,6 +47,12 @@ const Hint kDeleteHints[] = {
 const Hint kSegmentHints[] = {
     {L"TYPE", L"ss / mm:ss / hh:mm:ss"},
     {L"ENTER", L"next / set"},
+    {L"ESC", L"cancel"},
+};
+
+const Hint kRenameHints[] = {
+    {L"TYPE", L"new name"},
+    {L"ENTER", L"rename"},
     {L"ESC", L"cancel"},
 };
 
@@ -389,6 +395,34 @@ void drawSegmentBar(Canvas& c, const App& app, const Rect& b, int y) {
     }
 }
 
+void drawRenameBar(Canvas& c, const App& app, const Rect& b, int y) {
+    Style bg(theme::text, theme::panelAlt);
+    c.fill(b.x + 1, y, b.w - 2, 1, L' ', bg);
+
+    c.text(b.x + 2, y, L"RENAME", Style(theme::accent2, theme::panelAlt, true));
+
+    int qx = b.x + 9;
+    int rightSpace = b.w >= 54 ? 28 : 0;
+    int queryMax = b.w - 2 - 9 - rightSpace;
+    if (queryMax < 4) queryMax = 4;
+
+    if (app.renameInput.empty()) {
+        c.text(qx, y, elide(L"enter a new name", queryMax),
+               Style(theme::textFaint, theme::panelAlt));
+    } else {
+        c.text(qx, y, elide(app.renameInput, queryMax),
+               Style(theme::text, theme::panelAlt, true));
+    }
+    std::wstring shown = elide(app.renameInput, queryMax);
+    int cx = qx + static_cast<int>(shown.size());
+    if (cx >= qx + queryMax) cx = qx + queryMax - 1;
+    c.set(cx, y, glyph::CURSOR, Style(theme::accent2, theme::panelAlt));
+
+    if (b.w >= 54)
+        c.textRight(b.x + b.w - 3, y, L"ENTER rename  ESC cancel",
+                    Style(theme::textFaint, theme::panelAlt));
+}
+
 void drawPlaylist(Canvas& c, const App& app) {
     const Layout& L = app.layout;
     const Rect& b = L.playlist;
@@ -417,7 +451,9 @@ void drawPlaylist(Canvas& c, const App& app) {
 
     if (L.searchRow >= 0) {
         bool showFilter = (app.searching || !app.query.empty()) && !app.enteringUrl;
-        if (app.enteringSegment) {
+        if (app.renaming) {
+            drawRenameBar(c, app, b, L.searchRow);
+        } else if (app.enteringSegment) {
             drawSegmentBar(c, app, b, L.searchRow);
         } else if (showFilter) {
             int y = L.searchRow;
@@ -978,6 +1014,9 @@ void drawFooter(Canvas& c, const App& app) {
     if (app.confirmDelete) {
         drawHints(c, y, kDeleteHints, sizeof(kDeleteHints) / sizeof(kDeleteHints[0]), 1,
                   c.width() - 1);
+    } else if (app.renaming) {
+        drawHints(c, y, kRenameHints, sizeof(kRenameHints) / sizeof(kRenameHints[0]), 1,
+                  c.width() - 1);
     } else if (app.enteringSegment) {
         drawHints(c, y, kSegmentHints, sizeof(kSegmentHints) / sizeof(kSegmentHints[0]), 1,
                   c.width() - 1);
@@ -1092,7 +1131,7 @@ void drawHelp(Canvas& c, const App& app) {
         drawKeyLine(c, lx, y, L"B / F5", L"playlists / rescan", 9);
         drawKeyLine(c, rx, y, L"BAR", L"seek", 9);
         ++y;
-        drawKeyLine(c, lx, y, L"dd / ESC", L"delete / clear", 9);
+        drawKeyLine(c, lx, y, L"dd / re", L"delete / rename", 9);
         drawKeyLine(c, rx, y, L"WHEEL", L"scroll list", 9);
         ++y;
         drawKeyLine(c, lx, y, L"Q", L"quit", 9);

@@ -98,6 +98,8 @@ public:
     bool showHelp;
     bool confirmDelete;
     std::wstring deletePath;
+    bool renaming;
+    std::wstring renameInput;
     std::wstring status;
     Clock::time_point statusAt;
     double statusTtl;
@@ -151,6 +153,12 @@ private:
 
     bool ddPending_;
     Clock::time_point ddAt_;
+    bool renamePending_;
+    Clock::time_point renameAt_;
+    bool renameArmed_;
+    RepeatMode renameSavedRepeat_;
+    bool renamePlaylist_;
+    std::wstring renameTarget_;
 
     void rescan();
     void rebuildView(int keepTrack = -1);
@@ -162,6 +170,8 @@ private:
     void playIndex(int trackIndex);
     void openDeleteConfirm();
     void deleteConfirmedTrack();
+    void openRenameEntry();
+    void submitRenameInput();
     void openSegmentEntry();
     void submitSegmentInput();
     void clearSegment();

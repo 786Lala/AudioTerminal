@@ -101,6 +101,19 @@ bool parseTimestamp(const std::wstring& text, double* seconds) {
     return true;
 }
 
+// A rename stays inside the current folder: path separators and characters
+// Windows cannot store would either fail or silently move the file elsewhere.
+bool validRenameName(const std::wstring& name) {
+    if (name.empty() || name == L"." || name == L"..") return false;
+    for (size_t i = 0; i < name.size(); ++i) {
+        wchar_t c = name[i];
+        if (c < 32 || c == L'/' || c == L'\\' || c == L':' || c == L'*' || c == L'?'
+            || c == L'"' || c == L'<' || c == L'>' || c == L'|')
+            return false;
+    }
+    return true;
+}
+
 std::wstring clipboardText() {
 #ifdef _WIN32
     if (!::IsClipboardFormatAvailable(CF_UNICODETEXT)) return std::wstring();
@@ -173,6 +186,7 @@ App::App()
       segmentEnd(0.0),
       showHelp(false),
       confirmDelete(false),
+      renaming(false),
       statusTtl(0.0),
       silentMode(false),
       persistConfig(true),
@@ -193,7 +207,12 @@ App::App()
       warnedMinute_(false),
       warnedTenSeconds_(false),
       ddPending_(false),
-      ddAt_(Clock::now()) {
+      ddAt_(Clock::now()),
+      renamePending_(false),
+      renameAt_(Clock::now()),
+      renameArmed_(false),
+      renameSavedRepeat_(kRepeatAll),
+      renamePlaylist_(false) {
     levels.assign(40, 0.0f);
 }
 
@@ -284,7 +303,7 @@ void App::tick() {
 void App::draw(Canvas& canvas) {
     canvas.setMono(!colorEnabled_);
     computeLayout(layout, canvas.width(), canvas.height(),
-                  searching || !query.empty() || enteringUrl || enteringSegment ||
+                  searching || !query.empty() || enteringUrl || enteringSegment || renaming ||
                       download.busy());
     ensureVisible();
     renderApp(canvas, *this);
@@ -575,6 +594,240 @@ void App::deleteConfirmedTrack() {
     }
     ensureVisible();
     setStatus(L"Deleted " + (fileName.empty() ? title : fileName), 3.0);
+}
+
+void App::openRenameEntry() {
+    renaming = false;
+    renameInput.clear();
+    renamePlaylist_ = false;
+    renameTarget_.clear();
+
+    if (activePlaylist >= 0 && activePlaylist < static_cast<int>(playlists.size())) {
+        // Inside a playlist section the shortcut renames the playlist folder.
+        renamePlaylist_ = true;
+        renameTarget_ = playlists[static_cast<size_t>(activePlaylist)].path;
+        renameInput = playlists[static_cast<size_t>(activePlaylist)].name;
+    } else {
+        if (view.empty() || selected < 0 || selected >= static_cast<int>(view.size())) {
+            setStatus(L"No track selected", 2.0);
+            return;
+        }
+        size_t ti = view[static_cast<size_t>(selected)];
+        if (ti >= tracks.size()) return;
+
+        renameTarget_ = tracks[ti].path;
+        std::wstring name = fileNameOf(renameTarget_);
+        size_t dot = name.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot > 0) name = name.substr(0, dot);
+        renameInput = name;
+    }
+
+    searching = false;
+    enteringUrl = false;
+    enteringSegment = false;
+    showHelp = false;
+    confirmDelete = false;
+    ddPending_ = false;
+    renaming = true;
+    status.clear();
+    statusTtl = 0.0;
+}
+
+void App::submitRenameInput() {
+    std::wstring entered = trimW(renameInput);
+    renaming = false;
+    renameInput.clear();
+
+    if (!validRenameName(entered)) {
+        setStatus(L"Invalid name", 3.0);
+        return;
+    }
+
+    if (renamePlaylist_) {
+        std::wstring oldDir = renameTarget_;
+        renameTarget_.clear();
+        int pi = activePlaylist;
+        if (pi < 0 || pi >= static_cast<int>(playlists.size()) ||
+            !pathEquals(playlists[static_cast<size_t>(pi)].path, oldDir)) {
+            setStatus(L"Playlist is no longer available", 3.0);
+            return;
+        }
+
+        std::wstring newDir = joinPath(directoryOf(oldDir), entered);
+        if (newDir == oldDir) {
+            writePlaylistMarker(oldDir, entered);
+            playlists[static_cast<size_t>(pi)].name = entered;
+            setStatus(L"Playlist renamed to " + entered, 3.0);
+            return;
+        }
+        if (!pathEquals(newDir, oldDir) && pathExists(newDir)) {
+            setStatus(L"A folder named \"" + entered + L"\" already exists", 4.0);
+            return;
+        }
+
+        auto remap = [&](const std::wstring& path) {
+            if (!pathIsInside(path, oldDir)) return path;
+            return newDir + path.substr(oldDir.size());
+        };
+
+        bool currentInside =
+            current >= 0 && current < static_cast<int>(tracks.size()) &&
+            pathIsInside(tracks[static_cast<size_t>(current)].path, oldDir);
+        std::wstring oldCurrentPath =
+            currentInside ? tracks[static_cast<size_t>(current)].path : std::wstring();
+        bool wasLoaded = currentInside && audio.isLoaded();
+        bool wasPlaying = wasLoaded && audio.isPlaying();
+        double wasPosition = wasLoaded ? audio.position() : 0.0;
+        if (wasLoaded) audio.close();
+
+        if (!renamePath(oldDir, newDir)) {
+            if (wasLoaded) {
+                std::string error;
+                if (audio.open(oldCurrentPath, &error)) {
+                    audio.seek(wasPosition);
+                    audio.setVolume(muted ? 0.0f : volume);
+                    if (wasPlaying) audio.play();
+                }
+            }
+            setStatus(L"Could not rename playlist to " + entered, 5.0);
+            return;
+        }
+
+        writePlaylistMarker(newDir, entered);
+        playlists[static_cast<size_t>(pi)].path = newDir;
+        playlists[static_cast<size_t>(pi)].name = entered;
+
+        for (size_t i = 0; i < tracks.size(); ++i) {
+            std::wstring oldPath = tracks[i].path;
+            std::wstring newPath = remap(oldPath);
+            if (newPath == oldPath) continue;
+            std::map<std::wstring, ListenStat>::iterator it =
+                stats_.find(pathKey(oldPath));
+            if (it != stats_.end()) {
+                ListenStat stat = it->second;
+                stat.path = newPath;
+                stats_.erase(it);
+                stats_[pathKey(newPath)] = stat;
+                statsDirty_ = true;
+            }
+            tracks[i].path = newPath;
+        }
+
+        segmentPath_ = remap(segmentPath_);
+        segmentTargetPath_ = remap(segmentTargetPath_);
+
+        std::wstring newCurrentPath = remap(oldCurrentPath);
+        if (wasLoaded) {
+            std::string error;
+            if (audio.open(newCurrentPath, &error)) {
+                audio.seek(wasPosition);
+                audio.setVolume(muted ? 0.0f : volume);
+                if (wasPlaying) audio.play();
+                listenPos_ = audio.position();
+            } else {
+                setStatus(L"Renamed, but playback could not resume", 5.0);
+                rebuildView();
+                return;
+            }
+        }
+
+        rebuildView();
+        setStatus(L"Playlist renamed to " + entered, 3.0);
+        return;
+    }
+
+    std::wstring oldPath = renameTarget_;
+    renameTarget_.clear();
+    int ti = trackIndexForPath(oldPath);
+    if (ti < 0) {
+        setStatus(L"Track is no longer available", 3.0);
+        return;
+    }
+
+    std::wstring ext = extensionOf(oldPath);
+    std::wstring newName = entered;
+    if (!ext.empty() && !endsWithNoCase(newName, L"." + ext)) newName += L"." + ext;
+    std::wstring newPath = joinPath(directoryOf(oldPath), newName);
+
+    if (newPath == oldPath) {
+        setStatus(L"Name unchanged", 2.0);
+        return;
+    }
+    if (!pathEquals(newPath, oldPath) && pathExists(newPath)) {
+        setStatus(L"\"" + newName + L"\" already exists", 4.0);
+        return;
+    }
+
+    bool wasLoaded = current == ti && audio.isLoaded();
+    bool wasPlaying = wasLoaded && audio.isPlaying();
+    double wasPosition = wasLoaded ? audio.position() : 0.0;
+    if (wasLoaded) audio.close();
+
+    if (!renamePath(oldPath, newPath)) {
+        if (wasLoaded) {
+            std::string error;
+            if (audio.open(oldPath, &error)) {
+                audio.seek(wasPosition);
+                audio.setVolume(muted ? 0.0f : volume);
+                if (wasPlaying) audio.play();
+            }
+        }
+        setStatus(L"Could not rename " + fileNameOf(oldPath), 5.0);
+        return;
+    }
+
+    std::wstring oldFileName = fileNameOf(oldPath);
+    std::wstring newFileName = fileNameOf(newPath);
+    std::wstring oldStem = oldFileName;
+    std::wstring newStem = newFileName;
+    size_t oldDot = oldStem.find_last_of(L'.');
+    size_t newDot = newStem.find_last_of(L'.');
+    if (oldDot != std::wstring::npos && oldDot > 0) oldStem = oldStem.substr(0, oldDot);
+    if (newDot != std::wstring::npos && newDot > 0) newStem = newStem.substr(0, newDot);
+
+    Track original = tracks[static_cast<size_t>(ti)];
+    Track reloaded;
+    if (loadTrack(newPath, &reloaded)) {
+        // Tags are unchanged by the rename; only file-derived titles need the
+        // new name. Keep the listening history that scanMusic does not fill in.
+        reloaded.listened = original.listened;
+        reloaded.playCount = original.playCount;
+        reloaded.lastPlayed = original.lastPlayed;
+        tracks[static_cast<size_t>(ti)] = reloaded;
+    } else {
+        Track& track = tracks[static_cast<size_t>(ti)];
+        if (track.title == oldStem || track.title == oldFileName) track.title = newStem;
+        track.path = newPath;
+        track.ext = extensionOf(newPath);
+    }
+
+    std::map<std::wstring, ListenStat>::iterator it = stats_.find(pathKey(oldPath));
+    if (it != stats_.end()) {
+        ListenStat stat = it->second;
+        stat.path = newPath;
+        stats_.erase(it);
+        stats_[pathKey(newPath)] = stat;
+        statsDirty_ = true;
+    }
+    if (pathEquals(segmentPath_, oldPath)) segmentPath_ = newPath;
+    if (pathEquals(segmentTargetPath_, oldPath)) segmentTargetPath_ = newPath;
+
+    if (wasLoaded) {
+        std::string error;
+        if (audio.open(newPath, &error)) {
+            audio.seek(wasPosition);
+            audio.setVolume(muted ? 0.0f : volume);
+            if (wasPlaying) audio.play();
+            listenPos_ = audio.position();
+        } else {
+            setStatus(L"Renamed, but playback could not resume", 5.0);
+            rebuildView(ti);
+            return;
+        }
+    }
+
+    rebuildView(ti);
+    setStatus(L"Renamed to " + newName, 3.0);
 }
 
 bool App::segmentApplies() const {
@@ -1214,6 +1467,13 @@ void App::handleKey(const InputEvent& ev) {
         return;
     }
 
+    // "re" is a two-key shortcut, like "dd" for delete. Any other key ends the
+    // sequence; the R key still cycles repeat when it is not followed by E.
+    if (!ctrl && lower != L'r' && lower != L'e') {
+        renamePending_ = false;
+        renameArmed_ = false;
+    }
+
     bool ddKey = !ctrl && lower == L'd';
     if (!ddKey) ddPending_ = false;
 
@@ -1225,6 +1485,32 @@ void App::handleKey(const InputEvent& ev) {
             deletePath.clear();
             setStatus(L"Delete cancelled", 1.5);
         }
+        return;
+    }
+
+    if (renaming) {
+        ddPending_ = false;
+        if (vk == VK_ESCAPE) {
+            renaming = false;
+            renameInput.clear();
+            setStatus(L"Rename cancelled", 1.5);
+            return;
+        }
+        if (vk == VK_RETURN) {
+            submitRenameInput();
+            return;
+        }
+        if (vk == VK_BACK) {
+            if (!renameInput.empty()) renameInput.erase(renameInput.size() - 1);
+            return;
+        }
+        if (ctrl && (ch == 22 || vk == L'V')) {
+            std::wstring paste = clipboardText();
+            if (!paste.empty() && renameInput.size() + paste.size() < 260)
+                renameInput += paste;
+            return;
+        }
+        if (ch >= 32 && ch != 127 && renameInput.size() < 255) renameInput += ch;
         return;
     }
 
@@ -1319,6 +1605,15 @@ void App::handleKey(const InputEvent& ev) {
             query += ch;
             rebuildView();
         }
+        return;
+    }
+
+    if (renamePending_ && !ctrl && lower == L'e' &&
+        secondsSince(renameAt_) <= 1.5) {
+        renamePending_ = false;
+        if (renameArmed_) repeat = renameSavedRepeat_;
+        renameArmed_ = false;
+        openRenameEntry();
         return;
     }
 
@@ -1442,6 +1737,12 @@ void App::handleKey(const InputEvent& ev) {
         return;
     }
     if (lower == L'r') {
+        if (!renamePending_ || secondsSince(renameAt_) > 1.5) {
+            renameSavedRepeat_ = repeat;
+            renameArmed_ = true;
+        }
+        renamePending_ = true;
+        renameAt_ = Clock::now();
         cycleRepeat();
         return;
     }
@@ -1475,7 +1776,7 @@ void App::handleKey(const InputEvent& ev) {
 }
 
 void App::handleMouse(const InputEvent& ev) {
-    if (confirmDelete || enteringSegment) return;
+    if (confirmDelete || enteringSegment || renaming) return;
     if (showHelp) {
         if (ev.button != 0) showHelp = false;
         return;

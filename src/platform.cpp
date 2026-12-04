@@ -120,6 +120,10 @@ bool removeFile(const std::wstring& path) {
     return ::DeleteFileW(path.c_str()) != 0;
 }
 
+bool renamePath(const std::wstring& from, const std::wstring& to) {
+    return ::MoveFileW(from.c_str(), to.c_str()) != 0;
+}
+
 bool isRegularFile(const std::wstring& path) {
     DWORD a = ::GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
@@ -325,6 +329,10 @@ bool makeDirectories(const std::wstring& path) {
 
 bool removeFile(const std::wstring& path) {
     return ::unlink(wideToUtf8(path).c_str()) == 0;
+}
+
+bool renamePath(const std::wstring& from, const std::wstring& to) {
+    return ::rename(wideToUtf8(from).c_str(), wideToUtf8(to).c_str()) == 0;
 }
 
 bool isRegularFile(const std::wstring& path) {
